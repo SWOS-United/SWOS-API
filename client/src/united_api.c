@@ -306,14 +306,14 @@ void United_LoginBegin(const char *user, const char *password)
     snprintf(s_password, sizeof s_password, "%s", password);
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
     {
-        /* The site matches names in capitals (SWOS 2020 sent _strupr'd ones); the password
-         * as typed. In the body, never the URL: it stays out of the site's logs. */
-        char up[40], u[128], p[200], form[400];
+        /* The name goes in small letters, always (capitals are only how a game shows it); the
+         * password as typed. In the body, never the URL: it stays out of the site's logs. */
+        char name[40], u[128], p[200], form[400];
         uint32_t i;
-        for (i = 0; user[i] && i < sizeof up - 1; i++)
-            up[i] = (char)(user[i] >= 'a' && user[i] <= 'z' ? user[i] - 'a' + 'A' : user[i]);
-        up[i] = 0;
-        Https_Escape(up, u, sizeof u);
+        for (i = 0; user[i] && i < sizeof name - 1; i++)
+            name[i] = (char)(user[i] >= 'A' && user[i] <= 'Z' ? user[i] - 'A' + 'a' : user[i]);
+        name[i] = 0;
+        Https_Escape(name, u, sizeof u);
         Https_Escape(password, p, sizeof p);
         if (United_NewSite()) {
             snprintf(form, sizeof form, "username=%s&password=%s", u, p);
