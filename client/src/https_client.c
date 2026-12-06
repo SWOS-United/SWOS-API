@@ -408,6 +408,11 @@ static struct {
 static int async_main(void *unused)
 {
     (void)unused;
+    /* Below the game's own: a TLS handshake is some hundred ms of arithmetic on an original
+     * Xbox, which at the game's priority took turns with its loop and held frames up by as
+     * much (the link's round trips with them). Low, it runs while the game waits for the
+     * screen, and takes longer only by what that leaves it. */
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
     Https_Request(s_async.url, s_async.form, &s_async.reply);
     SDL_AtomicSet(&s_async.done, 1);
     return 0;
