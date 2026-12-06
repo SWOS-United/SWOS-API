@@ -64,6 +64,9 @@ int32_t     United_CanWrap(void);       /* 1: this site has the wrapped log-in (
 int32_t     United_PasswordMask(uint8_t mask[UNITED_PASSWORD_BYTES]);
 /* 1: the last refusal was a wrong name or password, not a network error or too many tries. */
 int32_t     United_LoginWrong(void);
+/* The logged-in player's name as the account spells it (the new site says it), for showing only --
+ * the name is sent in small letters regardless; "" when the site did not say. */
+const char *United_ShownName(void);
 const char *United_LoginError(void);
 void        United_LoginRefuse(const char *why);   /* (a log-in the caller will not have) */
 /* The logged-in player (0 / "": nobody). */

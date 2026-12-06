@@ -290,6 +290,7 @@ static char    s_apiKey[80];            /* (the new site's, for this session) */
 static int32_t s_checking;
 static int32_t s_wrappedLogin;          /* this log-in sends password_wrapped, not the password */
 static int32_t s_wrong;                 /* the last refusal: a wrong name or password */
+static char    s_shownName[40];         /* the name as the account spells it (the new site's answer) */
 static char    s_streamKey[64];         /* the new site's answer to a typed password: only until
                                          * United_PasswordMask has made the mask from it */
 
@@ -309,18 +310,20 @@ static void login_begin(const char *user, const char *field, const char *value)
     s_error[0] = 0;
     s_apiKey[0] = 0;
     s_wrong = 0;
+    s_shownName[0] = 0;
     memset(s_streamKey, 0, sizeof s_streamKey);
-    snprintf(s_user, sizeof s_user, "%s", user);
+    {   /* The name in small letters, always -- sent so, and kept so (United_UserName): capitals
+         * are only how a game shows it, and the account's own spelling is United_ShownName. */
+        uint32_t i;
+        for (i = 0; user[i] && i < sizeof s_user - 1; i++)
+            s_user[i] = (char)(user[i] >= 'A' && user[i] <= 'Z' ? user[i] - 'A' + 'a' : user[i]);
+        s_user[i] = 0;
+    }
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
     {
-        /* The name goes in small letters, always (capitals are only how a game shows it); the
-         * password as typed. In the body, never the URL: it stays out of the site's logs. */
-        char name[40], u[128], p[200], form[400];
-        uint32_t i;
-        for (i = 0; user[i] && i < sizeof name - 1; i++)
-            name[i] = (char)(user[i] >= 'A' && user[i] <= 'Z' ? user[i] - 'A' + 'a' : user[i]);
-        name[i] = 0;
-        Https_Escape(name, u, sizeof u);
+        /* The password as typed. In the body, never the URL: it stays out of the site's logs. */
+        char u[128], p[200], form[400];
+        Https_Escape(s_user, u, sizeof u);
         Https_Escape(value, p, sizeof p);
         if (United_NewSite()) {
             snprintf(form, sizeof form, "username=%s&%s=%s", u, field, p);
@@ -366,6 +369,7 @@ int32_t United_CanWrap(void)
 }
 
 int32_t United_LoginWrong(void) { return s_wrong; }
+const char *United_ShownName(void) { return s_userId > 0 ? s_shownName : ""; }
 
 int32_t United_PasswordMask(uint8_t mask[UNITED_PASSWORD_BYTES])
 {
@@ -402,6 +406,7 @@ static int32_t poll_new_site(HttpsReply *reply)
     if (strcmp(status, "ok") == 0 && id > 0) {
         s_userId = id;
         United_JsonText(all, "$.api_key", s_apiKey, sizeof s_apiKey);
+        United_JsonText(all, "$.username", s_shownName, sizeof s_shownName);
         if (!s_wrappedLogin)            /* (a wrapped log-in's answer never has one) */
             United_JsonText(all, "$.streamkey", s_streamKey, sizeof s_streamKey);
         fprintf(stderr, "[account] logged in as %s (swos.swosunited.com)\n", s_user);
