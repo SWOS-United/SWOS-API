@@ -47,5 +47,8 @@ void    Https_Escape(const char *in, char *out, uint32_t cap);
  * 1 done (*reply filled, the caller frees it), and the slot is free again. One at a time. */
 int32_t Https_RequestAsync(const char *url, const char *form);    /* 0 started */
 int32_t Https_PollAsync(HttpsReply *reply);
+/* How far the reply now being read has come, for a progress bar: its bytes so far, and how many
+ * it will be once the server has said so (0: not known yet, or never said). */
+void    Https_Progress(uint32_t *got, uint32_t *total);
 
 #endif /* HTTPS_CLIENT_H */

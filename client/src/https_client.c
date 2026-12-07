@@ -18,7 +18,12 @@
 #include "psa/crypto.h"
 #include "swos_io.h"            /* swos_data_path: cacert.pem beside the game, or in its assets */
 
-enum { MAX_REPLY = 4 << 20, MAX_REDIRECTS = 3, TIMEOUT_MS = 15000 };
+/* (MAX_REPLY: 4 MB until 2026-12-07 -- a world's package is 4.4 MB and came cut off) */
+enum { MAX_REPLY = 64 << 20, MAX_REDIRECTS = 3, TIMEOUT_MS = 15000 };
+
+/* How far the reply being read has come (Https_Progress): its bytes so far and, once its head
+ * says so (Content-Length), how many it will be -- 0 unknown. Written by the reading thread. */
+static volatile uint32_t s_progressGot, s_progressTotal;
 
 static const char *const kUserAgent = "SWOSUnited/1";
 
@@ -77,13 +82,17 @@ static int32_t ca_list(void)
     return s_caLoaded > 0;
 }
 
+static int32_t header(const char *head, const char *name, char *out, uint32_t cap);
+
 /* Reads until the server closes (Connection: close) or MAX_REPLY. */
 static int32_t read_all(mbedtls_ssl_context *ssl, char **out, uint32_t *len)
 {
     uint32_t cap = 16384, n = 0;
+    int32_t headSeen = 0;
     char *buf = (char *)malloc(cap + 1);
     if (!buf)
         return -1;
+    s_progressGot = s_progressTotal = 0;
     for (;;) {
         int r;
         if (n == cap) {
@@ -111,6 +120,19 @@ static int32_t read_all(mbedtls_ssl_context *ssl, char **out, uint32_t *len)
             return -1;
         }
         n += (uint32_t)r;
+        s_progressGot = n;
+        if (!headSeen) {                /* (the head is in: how long the whole reply will be) */
+            char *end, value[24];
+            buf[n] = 0;
+            end = strstr(buf, "\r\n\r\n");
+            if (end) {
+                headSeen = 1;
+                *end = 0;               /* (header() reads the head alone) */
+                if (header(buf, "Content-Length", value, sizeof value))
+                    s_progressTotal = (uint32_t)(end + 4 - buf) + (uint32_t)strtoul(value, NULL, 10);
+                *end = '\r';
+            }
+        }
     }
     buf[n] = 0;
     *out = buf;
@@ -432,6 +454,14 @@ int32_t Https_RequestAsync(const char *url, const char *form)
         return 1;
     }
     return 0;
+}
+
+void Https_Progress(uint32_t *got, uint32_t *total)
+{
+    if (got)
+        *got = s_progressGot;
+    if (total)
+        *total = s_progressTotal;
 }
 
 int32_t Https_PollAsync(HttpsReply *reply)
