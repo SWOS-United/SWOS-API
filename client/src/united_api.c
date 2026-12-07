@@ -279,6 +279,7 @@ __attribute__((constructor)) static void united_https_test(void)
 
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
 #include "https_client.h"
+#include "mbedtls/sha256.h"
 #endif
 
 static char    s_error[64];
@@ -287,6 +288,11 @@ static char    s_password[64];          /* kept for submitting results (this pla
 static int32_t s_userId;
 static char    s_apiKey[80];            /* (the new site's, for this session) */
 static int32_t s_checking;
+static int32_t s_wrappedLogin;          /* this log-in sends password_wrapped, not the password */
+static int32_t s_wrong;                 /* the last refusal: a wrong name or password */
+static char    s_shownName[40];         /* the name as the account spells it (the new site's answer) */
+static char    s_streamKey[64];         /* the new site's answer to a typed password: only until
+                                         * United_PasswordMask has made the mask from it */
 
 int32_t     United_UserId(void)           { return s_userId; }
 /* The logged-in player's name; "" until the site has accepted the log-in, and after a refusal or a
@@ -297,39 +303,95 @@ const char *United_Password(void)         { return s_password; }
 const char *United_ApiKey(void)           { return s_apiKey; }
 const char *United_LoginError(void)       { return s_error; }
 
-void United_LoginBegin(const char *user, const char *password)
+/* field: "password", or "password_wrapped" (the new site only). */
+static void login_begin(const char *user, const char *field, const char *value)
 {
     s_userId = 0;
     s_error[0] = 0;
     s_apiKey[0] = 0;
-    snprintf(s_user, sizeof s_user, "%s", user);
-    snprintf(s_password, sizeof s_password, "%s", password);
+    s_wrong = 0;
+    s_shownName[0] = 0;
+    memset(s_streamKey, 0, sizeof s_streamKey);
+    {   /* The name in small letters, always -- sent so, and kept so (United_UserName): capitals
+         * are only how a game shows it, and the account's own spelling is United_ShownName. */
+        uint32_t i;
+        for (i = 0; user[i] && i < sizeof s_user - 1; i++)
+            s_user[i] = (char)(user[i] >= 'A' && user[i] <= 'Z' ? user[i] - 'A' + 'a' : user[i]);
+        s_user[i] = 0;
+    }
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
     {
-        /* The site matches names in capitals (SWOS 2020 sent _strupr'd ones); the password
-         * as typed. In the body, never the URL: it stays out of the site's logs. */
-        char up[40], u[128], p[200], form[400];
-        uint32_t i;
-        for (i = 0; user[i] && i < sizeof up - 1; i++)
-            up[i] = (char)(user[i] >= 'a' && user[i] <= 'z' ? user[i] - 'a' + 'A' : user[i]);
-        up[i] = 0;
-        Https_Escape(up, u, sizeof u);
-        Https_Escape(password, p, sizeof p);
+        /* The password as typed. In the body, never the URL: it stays out of the site's logs. */
+        char u[128], p[200], form[400];
+        Https_Escape(s_user, u, sizeof u);
+        Https_Escape(value, p, sizeof p);
         if (United_NewSite()) {
-            snprintf(form, sizeof form, "username=%s&password=%s", u, p);
+            snprintf(form, sizeof form, "username=%s&%s=%s", u, field, p);
             s_checking = Https_RequestAsync(United_NewApiUrl("auth/key", NULL), form) == 0;
-        } else {
+        } else if (!s_wrappedLogin) {
             snprintf(form, sizeof form, "section=login&format=csv&usr=%s&pwd=%s", u, p);
             s_checking = Https_RequestAsync(United_ApiUrl("user", NULL), form) == 0;
-        }
+        } else
+            s_checking = 0;             /* (the old site has no wrapped log-in) */
         memset(p, 0, sizeof p);
         memset(form, 0, sizeof form);
         if (!s_checking)
             snprintf(s_error, sizeof s_error, "COULD NOT START THE LOGIN");
     }
 #else
-    (void)password;
+    (void)field;
+    (void)value;
     snprintf(s_error, sizeof s_error, "THIS BUILD CANNOT LOG IN (NO HTTPS)");
+#endif
+}
+
+void United_LoginBegin(const char *user, const char *password)
+{
+    s_wrappedLogin = 0;
+    snprintf(s_password, sizeof s_password, "%s", password);
+    login_begin(user, "password", password);
+}
+
+void United_LoginBeginWrapped(const char *user, const char *wrappedHex)
+{
+    s_wrappedLogin = 1;
+    memset(s_password, 0, sizeof s_password);       /* (not known: the new site's results need none) */
+    login_begin(user, "password_wrapped", wrappedHex);
+}
+
+int32_t United_CanWrap(void)
+{
+#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
+    return United_NewSite();
+#else
+    return 0;
+#endif
+}
+
+int32_t United_LoginWrong(void) { return s_wrong; }
+const char *United_ShownName(void) { return s_userId > 0 ? s_shownName : ""; }
+
+int32_t United_PasswordMask(uint8_t mask[UNITED_PASSWORD_BYTES])
+{
+#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
+    static const char kSalt[] = "SWOSU password:";
+    char text[sizeof kSalt + sizeof s_streamKey];
+    uint8_t hash[32];
+    if (!s_streamKey[0])
+        return 0;
+    snprintf(text, sizeof text, "%s%s", kSalt, s_streamKey);
+    memset(s_streamKey, 0, sizeof s_streamKey);
+    if (mbedtls_sha256((const unsigned char *)text, strlen(text), hash, 0) != 0) {
+        memset(text, 0, sizeof text);
+        return 0;
+    }
+    memcpy(mask, hash, UNITED_PASSWORD_BYTES);
+    memset(text, 0, sizeof text);
+    memset(hash, 0, sizeof hash);
+    return 1;
+#else
+    (void)mask;
+    return 0;
 #endif
 }
 
@@ -344,10 +406,14 @@ static int32_t poll_new_site(HttpsReply *reply)
     if (strcmp(status, "ok") == 0 && id > 0) {
         s_userId = id;
         United_JsonText(all, "$.api_key", s_apiKey, sizeof s_apiKey);
+        United_JsonText(all, "$.username", s_shownName, sizeof s_shownName);
+        if (!s_wrappedLogin)            /* (a wrapped log-in's answer never has one) */
+            United_JsonText(all, "$.streamkey", s_streamKey, sizeof s_streamKey);
         fprintf(stderr, "[account] logged in as %s (swos.swosunited.com)\n", s_user);
         Https_Free(reply);
         return 1;
     }
+    s_wrong = strcmp(status, "invalid_credentials") == 0;
     snprintf(s_error, sizeof s_error, "%s",
              strcmp(status, "too_many_attempts") == 0 ? "TOO MANY TRIES - WAIT 5 MINUTES" :
              strcmp(status, "missing_credentials") == 0 ? "TYPE YOUR USERNAME AND PASSWORD" :
@@ -365,6 +431,7 @@ void United_LoginRefuse(const char *why)
     s_userId = 0;
     s_apiKey[0] = 0;
     memset(s_password, 0, sizeof s_password);
+    memset(s_streamKey, 0, sizeof s_streamKey);
     snprintf(s_error, sizeof s_error, "%s", why ? why : "");
 }
 
@@ -403,6 +470,7 @@ int32_t United_LoginPoll(void)
             return 1;
         }
     }
+    s_wrong = 1;
     snprintf(s_error, sizeof s_error, "WRONG USERNAME OR PASSWORD");
     fprintf(stderr, "[account] login refused for %s\n", s_user);
     Https_Free(&reply);
