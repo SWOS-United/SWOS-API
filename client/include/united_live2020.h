@@ -23,6 +23,8 @@ typedef struct {
     char    teams[2][24];
     int32_t goals[2];
     int32_t minute;
+    uint64_t unitedMatch;           /* a SWOS United match, by its recorder's id (the server's "source": "united",
+                                     * "matchGuid": "united-<16 hex>"); 0: a SWOS 2020 stream */
     int32_t state;                  /* 0 the lobby (no play yet), 1 played, 2 over (the server's matchState) */
 } UnitedLive2020;
 
