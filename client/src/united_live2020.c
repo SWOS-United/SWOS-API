@@ -100,6 +100,7 @@ struct UnitedLive2020Watch {
     uint32_t  cap, len;
     uint8_t  *in;               /* what came off the socket, not yet taken */
     uint32_t  inCap, inLen, inAt;
+    volatile int stop;          /* United_Live2020Stop: the reader gives up at its next look */
 };
 
 static int send_all(int s, const uint8_t *p, size_t n)
@@ -122,6 +123,20 @@ static int read_bytes(UnitedLive2020Watch *w, uint8_t *to, uint32_t n)
             ssize_t k;
             if (!w->in && !(w->in = (uint8_t *)malloc(w->inCap = 65536)))
                 return -1;
+            /* (waited for a quarter of a second at a time, so United_Live2020Stop ends it by its
+             *  flag: a shutdown() from another thread does not wake a recv() everywhere -- the
+             *  original Xbox's stack left the reader in it, and the viewer's way out waiting for
+             *  the reader for ever) */
+            for (;;) {
+                struct pollfd pf = { .fd = w->sock, .events = POLLIN };
+                const int r = poll(&pf, 1, 250);
+                if (w->stop)
+                    return -1;
+                if (r > 0)
+                    break;
+                if (r < 0 && errno != EINTR)
+                    return -1;
+            }
             k = recv(w->sock, w->in, w->inCap, 0);
             if (k <= 0)
                 return -1;
@@ -326,7 +341,10 @@ int32_t United_Live2020Read(UnitedLive2020Watch *w, int32_t *text, const uint8_t
 
 void United_Live2020Stop(UnitedLive2020Watch *w)
 {
-    if (w && w->sock >= 0)
+    if (!w)
+        return;
+    w->stop = 1;
+    if (w->sock >= 0)
         shutdown(w->sock, SHUT_RDWR);
 }
 
