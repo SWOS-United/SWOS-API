@@ -84,6 +84,19 @@ int32_t United_Live2020List(UnitedLive2020 *out, int32_t cap)
         if (mjson_get_number(p, plen, "$.team2Goals", &v)) m.goals[1] = (int32_t)v;
         if (mjson_get_number(p, plen, "$.gameTime", &v)) m.minute = (int32_t)v;
         m.state = mjson_get_number(p, plen, "$.matchState", &v) ? (int32_t)v : 1;
+        {   /* The server lists SWOS United's own matches too (the ones its recorder shows): told
+             * apart by "source", named by the recorder's match id in "matchGuid". They are not
+             * SWOS 2020 streams -- the caller has them from the recorder, and takes the clock
+             * and the score from here. */
+            char source[16] = "", guid[40] = "";
+            mjson_get_string(p, plen, "$.source", source, sizeof source);
+            mjson_get_string(p, plen, "$.matchGuid", guid, sizeof guid);
+            if (!strcmp(source, "united")) {
+                m.unitedMatch = !strncmp(guid, "united-", 7) ? strtoull(guid + 7, NULL, 16) : 0;
+                if (!m.unitedMatch)
+                    continue;           /* (one without its id: neither a stream nor a score to place) */
+            }
+        }
         if (out && n < cap)
             out[n] = m;
         n++;
