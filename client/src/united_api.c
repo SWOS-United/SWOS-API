@@ -288,6 +288,7 @@ static char    s_password[64];          /* kept for submitting results (this pla
 static int32_t s_userId;
 static char    s_apiKey[80];            /* (the new site's, for this session) */
 static int32_t s_checking;
+static uint32_t s_ticket;               /* (the log-in's request, Https_StartAsync) */
 static int32_t s_wrappedLogin;          /* this log-in sends password_wrapped, not the password */
 static int32_t s_wrong;                 /* the last refusal: a wrong name or password */
 static char    s_shownName[40];         /* the name as the account spells it (the new site's answer) */
@@ -327,10 +328,10 @@ static void login_begin(const char *user, const char *field, const char *value)
         Https_Escape(value, p, sizeof p);
         if (United_NewSite()) {
             snprintf(form, sizeof form, "username=%s&%s=%s", u, field, p);
-            s_checking = Https_RequestAsync(United_NewApiUrl("auth/key", NULL), form) == 0;
+            s_checking = Https_StartAsync(United_NewApiUrl("auth/key", NULL), form, &s_ticket) == 0;
         } else if (!s_wrappedLogin) {
             snprintf(form, sizeof form, "section=login&format=csv&usr=%s&pwd=%s", u, p);
-            s_checking = Https_RequestAsync(United_ApiUrl("user", NULL), form) == 0;
+            s_checking = Https_StartAsync(United_ApiUrl("user", NULL), form, &s_ticket) == 0;
         } else
             s_checking = 0;             /* (the old site has no wrapped log-in) */
         memset(p, 0, sizeof p);
@@ -441,7 +442,7 @@ int32_t United_LoginPoll(void)
     HttpsReply reply;
     if (!s_checking)
         return s_userId > 0 ? 1 : -1;
-    if (!Https_PollAsync(&reply))
+    if (!Https_TakeAsync(s_ticket, &reply))
         return 0;
     s_checking = 0;
     if (United_NewSite() && reply.body && (reply.status == 200 || reply.status == 400 ||

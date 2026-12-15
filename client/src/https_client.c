@@ -425,7 +425,15 @@ static struct {
     SDL_atomic_t done;
     char        *url, *form;
     HttpsReply   reply;
+    uint32_t     ticket;                /* the running request's */
 } s_async;
+static uint32_t s_lastTicket;
+
+/* Finished replies their callers had not taken when the thread was wanted again (a screen left
+ * before its answer came: the thread stayed taken for the rest of the run, and every later request
+ * -- the log-in's too -- found it busy). Kept under their tickets for the caller that comes back. */
+enum { kParked = 4 };
+static struct { uint32_t ticket; HttpsReply reply; } s_parked[kParked];
 
 static int async_main(void *unused)
 {
@@ -440,19 +448,55 @@ static int async_main(void *unused)
     return 0;
 }
 
-int32_t Https_RequestAsync(const char *url, const char *form)
+/* The finished request's thread joined, its reply handed out (the slot free again). */
+static void async_collect(HttpsReply *reply)
 {
+    SDL_WaitThread(s_async.thread, NULL);
+    s_async.thread = NULL;
+    *reply = s_async.reply;
+    memset(&s_async.reply, 0, sizeof s_async.reply);
+    SDL_free(s_async.url);
+    SDL_free(s_async.form);
+    s_async.url = s_async.form = NULL;
+    s_async.ticket = 0;
+}
+
+int32_t Https_StartAsync(const char *url, const char *form, uint32_t *ticket)
+{
+    if (s_async.thread && SDL_AtomicGet(&s_async.done)) {
+        /* (done, not taken: set aside for its caller, in the oldest place if all are full) */
+        const uint32_t t = s_async.ticket;
+        int32_t i, at = 0;
+        for (i = 0; i < kParked; i++) {
+            if (!s_parked[i].ticket) { at = i; break; }
+            if (s_parked[i].ticket < s_parked[at].ticket)
+                at = i;
+        }
+        if (s_parked[at].ticket) {
+            fprintf(stderr, "[https] request %u's reply never taken: let go\n", (unsigned)s_parked[at].ticket);
+            Https_Free(&s_parked[at].reply);
+        }
+        async_collect(&s_parked[at].reply);
+        s_parked[at].ticket = t;
+    }
     if (s_async.thread)
         return 1;
     s_async.url  = SDL_strdup(url);
     s_async.form = form ? SDL_strdup(form) : NULL;
+    if (++s_lastTicket == 0)
+        s_lastTicket = 1;
+    s_async.ticket = s_lastTicket;
     SDL_AtomicSet(&s_async.done, 0);
     s_async.thread = SDL_CreateThread(async_main, "https", NULL);
     if (!s_async.thread) {
         SDL_free(s_async.url);
         SDL_free(s_async.form);
+        s_async.url = s_async.form = NULL;
+        s_async.ticket = 0;
         return 1;
     }
+    if (ticket)
+        *ticket = s_async.ticket;
     return 0;
 }
 
@@ -464,17 +508,23 @@ void Https_Progress(uint32_t *got, uint32_t *total)
         *total = s_progressTotal;
 }
 
-int32_t Https_PollAsync(HttpsReply *reply)
+int32_t Https_TakeAsync(uint32_t ticket, HttpsReply *reply)
 {
-    if (!s_async.thread || !SDL_AtomicGet(&s_async.done))
-        return 0;
-    SDL_WaitThread(s_async.thread, NULL);
-    s_async.thread = NULL;
-    *reply = s_async.reply;
-    memset(&s_async.reply, 0, sizeof s_async.reply);
-    SDL_free(s_async.url);
-    SDL_free(s_async.form);
-    s_async.url = s_async.form = NULL;
+    int32_t i;
+    if (ticket && s_async.thread && s_async.ticket == ticket) {
+        if (!SDL_AtomicGet(&s_async.done))
+            return 0;
+        async_collect(reply);
+        return 1;
+    }
+    for (i = 0; i < kParked; i++)
+        if (ticket && s_parked[i].ticket == ticket) {
+            *reply = s_parked[i].reply;
+            memset(&s_parked[i], 0, sizeof s_parked[i]);
+            return 1;
+        }
+    memset(reply, 0, sizeof *reply);
+    reply->status = HTTPS_EDROPPED;
     return 1;
 }
 
