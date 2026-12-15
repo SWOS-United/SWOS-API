@@ -14,6 +14,7 @@
 #include "mbedtls/entropy.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/threading.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 #include "swos_io.h"            /* swos_data_path: cacert.pem beside the game, or in its assets */
@@ -58,16 +59,67 @@ static int32_t split_url(const char *url, char *host, uint32_t hostCap, char *po
     return 0;
 }
 
+/* ---- mbedTLS on several threads ----
+ * Requests run on threads of their own (the log-in, the ticker, the teams, the outbox, an
+ * update...), often several at once. mbedTLS keeps global state -- the PSA layer's key slots and
+ * its random generator, which a TLS connection uses -- so it is built with MBEDTLS_THREADING_C,
+ * its mutexes SDL's (threading_alt.h), and everything global is set up once, under a lock,
+ * before the first request: the mutex functions, psa_crypto_init, the CA list. Until
+ * 2026-12-15 psaReady and the CA list's lock were made by whichever thread came first, with
+ * nothing between two that came together -- and the key slots had no lock at all. (A start-up
+ * whose download failed while others ran ended in a double free once in some thirty test runs:
+ * what such a race does.) */
+static void sdl_mutex_init(mbedtls_threading_mutex_t *m) { m->mutex = SDL_CreateMutex(); }
+static void sdl_mutex_free(mbedtls_threading_mutex_t *m)
+{
+    if (m->mutex)
+        SDL_DestroyMutex((SDL_mutex *)m->mutex);
+    m->mutex = NULL;
+}
+static int sdl_mutex_lock(mbedtls_threading_mutex_t *m)
+{
+    return m->mutex && SDL_LockMutex((SDL_mutex *)m->mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+}
+static int sdl_mutex_unlock(mbedtls_threading_mutex_t *m)
+{
+    return m->mutex && SDL_UnlockMutex((SDL_mutex *)m->mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+}
+
+static SDL_SpinLock s_setupSpin;        /* (needs no making: guards the making of s_setupLock) */
+static SDL_mutex   *s_setupLock;
+static int32_t      s_tlsReady;         /* 1 ready, -1 psa_crypto_init failed */
+
+static SDL_mutex *setup_lock(void)
+{
+    SDL_AtomicLock(&s_setupSpin);
+    if (!s_setupLock)
+        s_setupLock = SDL_CreateMutex();
+    SDL_AtomicUnlock(&s_setupSpin);
+    return s_setupLock;
+}
+
+/* mbedTLS's mutexes and the PSA layer (TLS 1.3 in mbedTLS 3.x needs it): once, by the first
+ * request, whichever thread it is on. 1 ready. */
+static int32_t tls_ready(void)
+{
+    SDL_mutex *lock = setup_lock();
+    SDL_LockMutex(lock);
+    if (!s_tlsReady) {
+        mbedtls_threading_set_alt(sdl_mutex_init, sdl_mutex_free, sdl_mutex_lock, sdl_mutex_unlock);
+        s_tlsReady = psa_crypto_init() == PSA_SUCCESS ? 1 : -1;
+    }
+    SDL_UnlockMutex(lock);
+    return s_tlsReady > 0;
+}
+
 /* The CA list: loaded once. */
 static mbedtls_x509_crt s_ca;
 static int32_t s_caLoaded;              /* 1 loaded, -1 could not be */
-static SDL_mutex *s_caLock;
 
 static int32_t ca_list(void)
 {
-    if (!s_caLock)
-        s_caLock = SDL_CreateMutex();
-    SDL_LockMutex(s_caLock);
+    SDL_mutex *lock = setup_lock();
+    SDL_LockMutex(lock);
     if (!s_caLoaded) {
         char path[1024];
         mbedtls_x509_crt_init(&s_ca);
@@ -78,7 +130,7 @@ static int32_t ca_list(void)
         if (s_caLoaded < 0)
             fprintf(stderr, "[https] no CA list at %s: certificates cannot be checked\n", path);
     }
-    SDL_UnlockMutex(s_caLock);
+    SDL_UnlockMutex(lock);
     return s_caLoaded > 0;
 }
 
@@ -354,17 +406,13 @@ int32_t Https_Upload(const char *url, const char *field, const char *filename, c
 
 static int32_t request(const char *url, const char *body, uint32_t bodyLen, const char *type, HttpsReply *reply)
 {
-    static int32_t psaReady;
     char current[1024], location[1024];
     int32_t hop, r = HTTPS_EPROTO;
 
     memset(reply, 0, sizeof *reply);
-    if (!psaReady) {                    /* (TLS 1.3 in mbedTLS 3.x needs the PSA layer) */
-        if (psa_crypto_init() != PSA_SUCCESS) {
-            reply->status = HTTPS_ETLS;
-            return HTTPS_ETLS;
-        }
-        psaReady = 1;
+    if (!tls_ready()) {
+        reply->status = HTTPS_ETLS;
+        return HTTPS_ETLS;
     }
     snprintf(current, sizeof current, "%s", url);
     for (hop = 0; hop <= MAX_REDIRECTS; hop++) {
