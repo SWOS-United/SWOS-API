@@ -7,7 +7,7 @@
  * never a menu's (SWOS United's online-records mod runs them on its worker).
  *
  * Where: PROJECT_RECORDS_API (the game's include/project_identity.h), else SWOS 2020's folder on
- * sensiblesoccer.de. The speedrun API builds its SQL from the request (no prepared statements),
+ * swos.swosunited.com. The speedrun API builds its SQL from the request (no prepared statements),
  * so only numbers made here and the escaped name are ever sent to it.
  */
 #ifndef UNITED_RECORDS_H

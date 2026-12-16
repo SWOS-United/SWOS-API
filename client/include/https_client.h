@@ -1,7 +1,7 @@
 /*
  * https_client.h -- HTTPS requests (SWOS United; native SDL builds with netplay, SWOS_HTTPS).
  *
- * For sensiblesoccer.de's API: the account log-in, the rankings, the leagues, the match
+ * For swos.swosunited.com's API: the account log-in, the rankings, the leagues, the match
  * results (src/online_account_united.c, src/united_api.c). mbedTLS (third_party/mbedtls, built
  * by fork.mk) over a plain socket, the server's certificate checked against the CA list beside
  * the game (cacert.pem, Mozilla's, from curl.se) and the host name -- SWOS 2020 ran curl with
