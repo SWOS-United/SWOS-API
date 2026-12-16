@@ -14,7 +14,7 @@
 #include <string.h>
 
 #ifndef PROJECT_RECORDS_API
-#define PROJECT_RECORDS_API "https://sensiblesoccer.de/swos2020"
+#define PROJECT_RECORDS_API "https://swos.swosunited.com/swos2020"
 #endif
 
 static int32_t same_name(const char *a, const char *b)     /* (ASCII, any case: the server's
