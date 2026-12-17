@@ -3,7 +3,8 @@
  */
 #include "https_client.h"
 
-#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
+/* (The web build: https_client_web.c, the browser's fetch.) */
+#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS) && !defined(__EMSCRIPTEN__)
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -576,4 +577,4 @@ int32_t Https_TakeAsync(uint32_t ticket, HttpsReply *reply)
     return 1;
 }
 
-#endif /* SWOS_SDL_BUILD && SWOS_HTTPS */
+#endif /* SWOS_SDL_BUILD && SWOS_HTTPS && !__EMSCRIPTEN__ */
