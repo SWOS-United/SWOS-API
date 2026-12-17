@@ -1,6 +1,6 @@
 /*
- * united_api.c -- SWOS United's online API, the game's side (include/united_api.h): the two
- * sites' addresses, their JSON and XML answers, and the log-in and its session. Part of SWOS-API's
+ * united_api.c -- SWOS United's online API, the game's side (include/united_api.h): the site's
+ * address, its JSON answers, and the log-in and its session. Part of SWOS-API's
  * client (client/README.md); SWOS United builds it from its submodule (fork.mk, fork.cmake).
  */
 /* SDL builds only: the accounts, the rankings and the leagues are SWOS United's online play,
@@ -15,20 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define UNITED_API_BASE "https://sensiblesoccer.de/index.php?option=com_swosapi"
-
-static int32_t s_newSite;
-
-void United_SetSite(const char *name)
-{
-    const char *env = getenv("SWOS_UNITED_SITE");
-    if (env && env[0])
-        name = env;
-    s_newSite = name && strcmp(name, "swosunited") == 0;
-}
-
-int32_t United_NewSite(void) { return s_newSite; }
 
 void United_NewApiUrlTo(char *url, uint32_t cap, const char *path, const char *query)
 {
@@ -197,62 +183,6 @@ int32_t United_JsonOk(const char *body, uint32_t len)
     return strcmp(v, "ok") == 0;
 }
 
-void United_ApiUrlTo(char *url, uint32_t cap, const char *view, const char *query)
-{
-    snprintf(url, cap, UNITED_API_BASE "&view=%s%s%s", view, query ? "&" : "", query ? query : "");
-}
-
-const char *United_ApiUrl(const char *view, const char *query)
-{
-    static char url[512];
-    United_ApiUrlTo(url, sizeof url, view, query);
-    return url;
-}
-
-const char *United_XmlBlock(const char *p, const char *end, const char *tag, const char **blockEnd)
-{
-    char open[64], close[64];
-    const char *a, *b;
-    snprintf(open, sizeof open, "<%s>", tag);
-    snprintf(close, sizeof close, "</%s>", tag);
-    a = p ? strstr(p, open) : NULL;
-    if (!a || a >= end)
-        return NULL;
-    b = strstr(a, close);
-    if (!b || b >= end)
-        return NULL;
-    *blockEnd = b + strlen(close);
-    return a + strlen(open);
-}
-
-const char *United_XmlText(const char *p, const char *end, const char *tag, char *out, uint32_t cap)
-{
-    const char *after, *a = United_XmlBlock(p, end, tag, &after), *b;
-    uint32_t n = 0;
-    out[0] = 0;
-    if (!a)
-        return NULL;
-    b = after - strlen(tag) - 3;            /* (the start of </tag>) */
-    while (a < b && n + 1 < cap) {
-        static const struct { const char *ent; char c; } k[5] = {
-            { "&amp;", '&' }, { "&lt;", '<' }, { "&gt;", '>' }, { "&quot;", '"' }, { "&apos;", '\'' },
-        };
-        int32_t i, hit = 0;
-        if (*a == '&')
-            for (i = 0; i < 5; i++)
-                if (strncmp(a, k[i].ent, strlen(k[i].ent)) == 0) {
-                    out[n++] = k[i].c;
-                    a += strlen(k[i].ent);
-                    hit = 1;
-                    break;
-                }
-        if (!hit)
-            out[n++] = *a++;
-    }
-    out[n] = 0;
-    return after;
-}
-
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
 #include <stdlib.h>
 #include "https_client.h"
@@ -284,10 +214,10 @@ __attribute__((constructor)) static void united_https_test(void)
 
 static char    s_error[64];
 static char    s_user[40];
-static char    s_password[64];          /* kept for submitting results (this player's own only) */
 static int32_t s_userId;
-static char    s_apiKey[80];            /* (the new site's, for this session) */
+static char    s_apiKey[80];            /* (the site's, for this session) */
 static int32_t s_checking;
+static uint32_t s_ticket;               /* (the log-in's request, Https_StartAsync) */
 static int32_t s_wrappedLogin;          /* this log-in sends password_wrapped, not the password */
 static int32_t s_wrong;                 /* the last refusal: a wrong name or password */
 static char    s_shownName[40];         /* the name as the account spells it (the new site's answer) */
@@ -299,11 +229,10 @@ int32_t     United_UserId(void)           { return s_userId; }
  * wrong password (s_user keeps what was typed, for the log lines) -- so nothing is sent or shown as
  * theirs on a log-in that did not happen. */
 const char *United_UserName(void)         { return s_userId > 0 ? s_user : ""; }
-const char *United_Password(void)         { return s_password; }
 const char *United_ApiKey(void)           { return s_apiKey; }
 const char *United_LoginError(void)       { return s_error; }
 
-/* field: "password", or "password_wrapped" (the new site only). */
+/* field: "password", or "password_wrapped". */
 static void login_begin(const char *user, const char *field, const char *value)
 {
     s_userId = 0;
@@ -325,14 +254,8 @@ static void login_begin(const char *user, const char *field, const char *value)
         char u[128], p[200], form[400];
         Https_Escape(s_user, u, sizeof u);
         Https_Escape(value, p, sizeof p);
-        if (United_NewSite()) {
-            snprintf(form, sizeof form, "username=%s&%s=%s", u, field, p);
-            s_checking = Https_RequestAsync(United_NewApiUrl("auth/key", NULL), form) == 0;
-        } else if (!s_wrappedLogin) {
-            snprintf(form, sizeof form, "section=login&format=csv&usr=%s&pwd=%s", u, p);
-            s_checking = Https_RequestAsync(United_ApiUrl("user", NULL), form) == 0;
-        } else
-            s_checking = 0;             /* (the old site has no wrapped log-in) */
+        snprintf(form, sizeof form, "username=%s&%s=%s", u, field, p);
+        s_checking = Https_StartAsync(United_NewApiUrl("auth/key", NULL), form, &s_ticket) == 0;
         memset(p, 0, sizeof p);
         memset(form, 0, sizeof form);
         if (!s_checking)
@@ -348,24 +271,13 @@ static void login_begin(const char *user, const char *field, const char *value)
 void United_LoginBegin(const char *user, const char *password)
 {
     s_wrappedLogin = 0;
-    snprintf(s_password, sizeof s_password, "%s", password);
     login_begin(user, "password", password);
 }
 
 void United_LoginBeginWrapped(const char *user, const char *wrappedHex)
 {
     s_wrappedLogin = 1;
-    memset(s_password, 0, sizeof s_password);       /* (not known: the new site's results need none) */
     login_begin(user, "password_wrapped", wrappedHex);
-}
-
-int32_t United_CanWrap(void)
-{
-#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
-    return United_NewSite();
-#else
-    return 0;
-#endif
 }
 
 int32_t United_LoginWrong(void) { return s_wrong; }
@@ -396,7 +308,7 @@ int32_t United_PasswordMask(uint8_t mask[UNITED_PASSWORD_BYTES])
 }
 
 #if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
-/* The new site's answer (frees it): 1 logged in, -1 refused. */
+/* The site's answer (frees it): 1 logged in, -1 refused. */
 static int32_t poll_new_site(HttpsReply *reply)
 {
     UnitedJson all = { reply->body, (int32_t)reply->length };
@@ -425,12 +337,11 @@ static int32_t poll_new_site(HttpsReply *reply)
 #endif
 
 /* After a log-in the site accepted, the caller's own reason to refuse it (SWOS United's ban list):
- * the session forgotten -- id, key, password -- and `why` is United_LoginError's. */
+ * the session forgotten -- id, key -- and `why` is United_LoginError's. */
 void United_LoginRefuse(const char *why)
 {
     s_userId = 0;
     s_apiKey[0] = 0;
-    memset(s_password, 0, sizeof s_password);
     memset(s_streamKey, 0, sizeof s_streamKey);
     snprintf(s_error, sizeof s_error, "%s", why ? why : "");
 }
@@ -441,38 +352,17 @@ int32_t United_LoginPoll(void)
     HttpsReply reply;
     if (!s_checking)
         return s_userId > 0 ? 1 : -1;
-    if (!Https_PollAsync(&reply))
+    if (!Https_TakeAsync(s_ticket, &reply))
         return 0;
     s_checking = 0;
-    if (United_NewSite() && reply.body && (reply.status == 200 || reply.status == 400 ||
-                                           reply.status == 401 || reply.status == 429))
+    if (reply.body && (reply.status == 200 || reply.status == 400 || reply.status == 401 || reply.status == 429))
         return poll_new_site(&reply);
-    if (reply.status != 200 || !reply.body) {
-        snprintf(s_error, sizeof s_error, "%s",
-                 reply.status == HTTPS_ECERT ? "SENSIBLESOCCER.DE'S CERTIFICATE DID NOT CHECK OUT" :
-                 reply.status == HTTPS_ENOCA ? "NO CERTIFICATE LIST (CACERT.PEM)" :
-                 reply.status < 0            ? (United_NewSite() ? "CANNOT REACH SWOS.SWOSUNITED.COM" :
-                                                                   "CANNOT REACH SENSIBLESOCCER.DE") :
-                 United_NewSite()            ? "SWOS.SWOSUNITED.COM DID NOT ANSWER" :
-                                               "SENSIBLESOCCER.DE DID NOT ANSWER");
-        fprintf(stderr, "[account] login: no answer (%d)\n", (int)reply.status);
-        Https_Free(&reply);
-        return -1;
-    }
-    /* "<user id>;<stream key>": a number before the ';' is a good account. */
-    {
-        const char *semi = strchr(reply.body, ';');
-        const int32_t id = semi ? atoi(reply.body) : 0;
-        if (id > 0) {
-            s_userId = id;
-            fprintf(stderr, "[account] logged in as %s\n", s_user);
-            Https_Free(&reply);
-            return 1;
-        }
-    }
-    s_wrong = 1;
-    snprintf(s_error, sizeof s_error, "WRONG USERNAME OR PASSWORD");
-    fprintf(stderr, "[account] login refused for %s\n", s_user);
+    snprintf(s_error, sizeof s_error, "%s",
+             reply.status == HTTPS_ECERT ? "SWOS.SWOSUNITED.COM'S CERTIFICATE DID NOT CHECK OUT" :
+             reply.status == HTTPS_ENOCA ? "NO CERTIFICATE LIST (CACERT.PEM)" :
+             reply.status < 0            ? "CANNOT REACH SWOS.SWOSUNITED.COM" :
+                                           "SWOS.SWOSUNITED.COM DID NOT ANSWER");
+    fprintf(stderr, "[account] login: no answer (%d)\n", (int)reply.status);
     Https_Free(&reply);
     return -1;
 #else

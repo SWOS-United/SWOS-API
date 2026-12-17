@@ -3,7 +3,8 @@
  */
 #include "https_client.h"
 
-#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS)
+/* (The web build: https_client_web.c, the browser's fetch.) */
+#if defined(SWOS_SDL_BUILD) && defined(SWOS_HTTPS) && !defined(__EMSCRIPTEN__)
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@
 #include "mbedtls/entropy.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/threading.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 #include "swos_io.h"            /* swos_data_path: cacert.pem beside the game, or in its assets */
@@ -58,16 +60,67 @@ static int32_t split_url(const char *url, char *host, uint32_t hostCap, char *po
     return 0;
 }
 
+/* ---- mbedTLS on several threads ----
+ * Requests run on threads of their own (the log-in, the ticker, the teams, the outbox, an
+ * update...), often several at once. mbedTLS keeps global state -- the PSA layer's key slots and
+ * its random generator, which a TLS connection uses -- so it is built with MBEDTLS_THREADING_C,
+ * its mutexes SDL's (threading_alt.h), and everything global is set up once, under a lock,
+ * before the first request: the mutex functions, psa_crypto_init, the CA list. Until
+ * 2026-12-15 psaReady and the CA list's lock were made by whichever thread came first, with
+ * nothing between two that came together -- and the key slots had no lock at all. (A start-up
+ * whose download failed while others ran ended in a double free once in some thirty test runs:
+ * what such a race does.) */
+static void sdl_mutex_init(mbedtls_threading_mutex_t *m) { m->mutex = SDL_CreateMutex(); }
+static void sdl_mutex_free(mbedtls_threading_mutex_t *m)
+{
+    if (m->mutex)
+        SDL_DestroyMutex((SDL_mutex *)m->mutex);
+    m->mutex = NULL;
+}
+static int sdl_mutex_lock(mbedtls_threading_mutex_t *m)
+{
+    return m->mutex && SDL_LockMutex((SDL_mutex *)m->mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+}
+static int sdl_mutex_unlock(mbedtls_threading_mutex_t *m)
+{
+    return m->mutex && SDL_UnlockMutex((SDL_mutex *)m->mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+}
+
+static SDL_SpinLock s_setupSpin;        /* (needs no making: guards the making of s_setupLock) */
+static SDL_mutex   *s_setupLock;
+static int32_t      s_tlsReady;         /* 1 ready, -1 psa_crypto_init failed */
+
+static SDL_mutex *setup_lock(void)
+{
+    SDL_AtomicLock(&s_setupSpin);
+    if (!s_setupLock)
+        s_setupLock = SDL_CreateMutex();
+    SDL_AtomicUnlock(&s_setupSpin);
+    return s_setupLock;
+}
+
+/* mbedTLS's mutexes and the PSA layer (TLS 1.3 in mbedTLS 3.x needs it): once, by the first
+ * request, whichever thread it is on. 1 ready. */
+static int32_t tls_ready(void)
+{
+    SDL_mutex *lock = setup_lock();
+    SDL_LockMutex(lock);
+    if (!s_tlsReady) {
+        mbedtls_threading_set_alt(sdl_mutex_init, sdl_mutex_free, sdl_mutex_lock, sdl_mutex_unlock);
+        s_tlsReady = psa_crypto_init() == PSA_SUCCESS ? 1 : -1;
+    }
+    SDL_UnlockMutex(lock);
+    return s_tlsReady > 0;
+}
+
 /* The CA list: loaded once. */
 static mbedtls_x509_crt s_ca;
 static int32_t s_caLoaded;              /* 1 loaded, -1 could not be */
-static SDL_mutex *s_caLock;
 
 static int32_t ca_list(void)
 {
-    if (!s_caLock)
-        s_caLock = SDL_CreateMutex();
-    SDL_LockMutex(s_caLock);
+    SDL_mutex *lock = setup_lock();
+    SDL_LockMutex(lock);
     if (!s_caLoaded) {
         char path[1024];
         mbedtls_x509_crt_init(&s_ca);
@@ -78,7 +131,7 @@ static int32_t ca_list(void)
         if (s_caLoaded < 0)
             fprintf(stderr, "[https] no CA list at %s: certificates cannot be checked\n", path);
     }
-    SDL_UnlockMutex(s_caLock);
+    SDL_UnlockMutex(lock);
     return s_caLoaded > 0;
 }
 
@@ -354,17 +407,13 @@ int32_t Https_Upload(const char *url, const char *field, const char *filename, c
 
 static int32_t request(const char *url, const char *body, uint32_t bodyLen, const char *type, HttpsReply *reply)
 {
-    static int32_t psaReady;
     char current[1024], location[1024];
     int32_t hop, r = HTTPS_EPROTO;
 
     memset(reply, 0, sizeof *reply);
-    if (!psaReady) {                    /* (TLS 1.3 in mbedTLS 3.x needs the PSA layer) */
-        if (psa_crypto_init() != PSA_SUCCESS) {
-            reply->status = HTTPS_ETLS;
-            return HTTPS_ETLS;
-        }
-        psaReady = 1;
+    if (!tls_ready()) {
+        reply->status = HTTPS_ETLS;
+        return HTTPS_ETLS;
     }
     snprintf(current, sizeof current, "%s", url);
     for (hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -425,7 +474,15 @@ static struct {
     SDL_atomic_t done;
     char        *url, *form;
     HttpsReply   reply;
+    uint32_t     ticket;                /* the running request's */
 } s_async;
+static uint32_t s_lastTicket;
+
+/* Finished replies their callers had not taken when the thread was wanted again (a screen left
+ * before its answer came: the thread stayed taken for the rest of the run, and every later request
+ * -- the log-in's too -- found it busy). Kept under their tickets for the caller that comes back. */
+enum { kParked = 4 };
+static struct { uint32_t ticket; HttpsReply reply; } s_parked[kParked];
 
 static int async_main(void *unused)
 {
@@ -440,19 +497,55 @@ static int async_main(void *unused)
     return 0;
 }
 
-int32_t Https_RequestAsync(const char *url, const char *form)
+/* The finished request's thread joined, its reply handed out (the slot free again). */
+static void async_collect(HttpsReply *reply)
 {
+    SDL_WaitThread(s_async.thread, NULL);
+    s_async.thread = NULL;
+    *reply = s_async.reply;
+    memset(&s_async.reply, 0, sizeof s_async.reply);
+    SDL_free(s_async.url);
+    SDL_free(s_async.form);
+    s_async.url = s_async.form = NULL;
+    s_async.ticket = 0;
+}
+
+int32_t Https_StartAsync(const char *url, const char *form, uint32_t *ticket)
+{
+    if (s_async.thread && SDL_AtomicGet(&s_async.done)) {
+        /* (done, not taken: set aside for its caller, in the oldest place if all are full) */
+        const uint32_t t = s_async.ticket;
+        int32_t i, at = 0;
+        for (i = 0; i < kParked; i++) {
+            if (!s_parked[i].ticket) { at = i; break; }
+            if (s_parked[i].ticket < s_parked[at].ticket)
+                at = i;
+        }
+        if (s_parked[at].ticket) {
+            fprintf(stderr, "[https] request %u's reply never taken: let go\n", (unsigned)s_parked[at].ticket);
+            Https_Free(&s_parked[at].reply);
+        }
+        async_collect(&s_parked[at].reply);
+        s_parked[at].ticket = t;
+    }
     if (s_async.thread)
         return 1;
     s_async.url  = SDL_strdup(url);
     s_async.form = form ? SDL_strdup(form) : NULL;
+    if (++s_lastTicket == 0)
+        s_lastTicket = 1;
+    s_async.ticket = s_lastTicket;
     SDL_AtomicSet(&s_async.done, 0);
     s_async.thread = SDL_CreateThread(async_main, "https", NULL);
     if (!s_async.thread) {
         SDL_free(s_async.url);
         SDL_free(s_async.form);
+        s_async.url = s_async.form = NULL;
+        s_async.ticket = 0;
         return 1;
     }
+    if (ticket)
+        *ticket = s_async.ticket;
     return 0;
 }
 
@@ -464,18 +557,24 @@ void Https_Progress(uint32_t *got, uint32_t *total)
         *total = s_progressTotal;
 }
 
-int32_t Https_PollAsync(HttpsReply *reply)
+int32_t Https_TakeAsync(uint32_t ticket, HttpsReply *reply)
 {
-    if (!s_async.thread || !SDL_AtomicGet(&s_async.done))
-        return 0;
-    SDL_WaitThread(s_async.thread, NULL);
-    s_async.thread = NULL;
-    *reply = s_async.reply;
-    memset(&s_async.reply, 0, sizeof s_async.reply);
-    SDL_free(s_async.url);
-    SDL_free(s_async.form);
-    s_async.url = s_async.form = NULL;
+    int32_t i;
+    if (ticket && s_async.thread && s_async.ticket == ticket) {
+        if (!SDL_AtomicGet(&s_async.done))
+            return 0;
+        async_collect(reply);
+        return 1;
+    }
+    for (i = 0; i < kParked; i++)
+        if (ticket && s_parked[i].ticket == ticket) {
+            *reply = s_parked[i].reply;
+            memset(&s_parked[i], 0, sizeof s_parked[i]);
+            return 1;
+        }
+    memset(reply, 0, sizeof *reply);
+    reply->status = HTTPS_EDROPPED;
     return 1;
 }
 
-#endif /* SWOS_SDL_BUILD && SWOS_HTTPS */
+#endif /* SWOS_SDL_BUILD && SWOS_HTTPS && !__EMSCRIPTEN__ */
