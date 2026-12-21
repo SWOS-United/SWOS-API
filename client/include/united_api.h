@@ -54,6 +54,11 @@ void        United_LoginRefuse(const char *why);   /* (a log-in the caller will 
 int32_t     United_UserId(void);
 const char *United_UserName(void);
 const char *United_ApiKey(void);        /* the site's key for this session; "" none */
+/* What the site's log-in gave for a matchmaker: who this account is, signed by the site, good for a
+ * day. Not secret from the matchmaker, which checks it with the site's public key -- but whoever
+ * holds it is this account there, so it goes to the matchmaker alone. "" none (not logged in, or a
+ * site that signs none). */
+const char *United_MatchmakerToken(void);
 
 
 #endif /* UNITED_API_H */
