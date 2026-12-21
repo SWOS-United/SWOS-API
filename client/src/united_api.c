@@ -216,6 +216,9 @@ static char    s_error[64];
 static char    s_user[40];
 static int32_t s_userId;
 static char    s_apiKey[80];            /* (the site's, for this session) */
+static char    s_mmToken[256];          /* the site's word to a matchmaker on who this is (its log-in's
+                                         * "matchmaker_token": the account's id, its name and an end,
+                                         * signed); "" when the site gives none */
 static int32_t s_checking;
 static uint32_t s_ticket;               /* (the log-in's request, Https_StartAsync) */
 static int32_t s_wrappedLogin;          /* this log-in sends password_wrapped, not the password */
@@ -230,6 +233,7 @@ int32_t     United_UserId(void)           { return s_userId; }
  * theirs on a log-in that did not happen. */
 const char *United_UserName(void)         { return s_userId > 0 ? s_user : ""; }
 const char *United_ApiKey(void)           { return s_apiKey; }
+const char *United_MatchmakerToken(void)  { return s_userId > 0 ? s_mmToken : ""; }
 const char *United_LoginError(void)       { return s_error; }
 
 /* field: "password", or "password_wrapped". */
@@ -318,6 +322,8 @@ static int32_t poll_new_site(HttpsReply *reply)
     if (strcmp(status, "ok") == 0 && id > 0) {
         s_userId = id;
         United_JsonText(all, "$.api_key", s_apiKey, sizeof s_apiKey);
+        s_mmToken[0] = 0;               /* (a site without the signing key answers without it) */
+        United_JsonText(all, "$.matchmaker_token", s_mmToken, sizeof s_mmToken);
         United_JsonText(all, "$.username", s_shownName, sizeof s_shownName);
         if (!s_wrappedLogin)            /* (a wrapped log-in's answer never has one) */
             United_JsonText(all, "$.streamkey", s_streamKey, sizeof s_streamKey);
@@ -342,6 +348,7 @@ void United_LoginRefuse(const char *why)
 {
     s_userId = 0;
     s_apiKey[0] = 0;
+    s_mmToken[0] = 0;
     memset(s_streamKey, 0, sizeof s_streamKey);
     snprintf(s_error, sizeof s_error, "%s", why ? why : "");
 }
