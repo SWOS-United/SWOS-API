@@ -135,64 +135,6 @@ static int32_t ca_list(void)
     return s_caLoaded > 0;
 }
 
-static int32_t header(const char *head, const char *name, char *out, uint32_t cap);
-
-/* Reads until the server closes (Connection: close) or MAX_REPLY. */
-static int32_t read_all(mbedtls_ssl_context *ssl, char **out, uint32_t *len)
-{
-    uint32_t cap = 16384, n = 0;
-    int32_t headSeen = 0;
-    char *buf = (char *)malloc(cap + 1);
-    if (!buf)
-        return -1;
-    s_progressGot = s_progressTotal = 0;
-    for (;;) {
-        int r;
-        if (n == cap) {
-            char *b;
-            if (cap >= MAX_REPLY)
-                break;
-            cap *= 2;
-            b = (char *)realloc(buf, cap + 1);
-            if (!b) {
-                free(buf);
-                return -1;
-            }
-            buf = b;
-        }
-        r = mbedtls_ssl_read(ssl, (unsigned char *)buf + n, cap - n);
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE ||
-            r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
-            continue;
-        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == 0)
-            break;
-        if (r < 0) {
-            if (n > 0)
-                break;              /* (a server that just closes the socket: what came is the reply) */
-            free(buf);
-            return -1;
-        }
-        n += (uint32_t)r;
-        s_progressGot = n;
-        if (!headSeen) {                /* (the head is in: how long the whole reply will be) */
-            char *end, value[24];
-            buf[n] = 0;
-            end = strstr(buf, "\r\n\r\n");
-            if (end) {
-                headSeen = 1;
-                *end = 0;               /* (header() reads the head alone) */
-                if (header(buf, "Content-Length", value, sizeof value))
-                    s_progressTotal = (uint32_t)(end + 4 - buf) + (uint32_t)strtoul(value, NULL, 10);
-                *end = '\r';
-            }
-        }
-    }
-    buf[n] = 0;
-    *out = buf;
-    *len = n;
-    return 0;
-}
-
 static int32_t header(const char *head, const char *name, char *out, uint32_t cap)
 {
     const uint32_t nl = (uint32_t)strlen(name);
@@ -213,6 +155,260 @@ static int32_t header(const char *head, const char *name, char *out, uint32_t ca
             return 1;
         }
     }
+    return 0;
+}
+
+/* ---- connections, kept ----
+ * A request used to resolve the name, connect, run the whole TLS handshake, say `Connection:
+ * close` and throw all of it away: 0.05 s of every 0.3 s request to the site, and a second and
+ * third request to the same server paid it again. A connection is now kept after its reply and
+ * the next request to that server takes it (measured 2026-12-21: 0.20 s instead of 0.30).
+ *
+ * Kept for kIdleMs at most: the site's server closes an idle connection after about a minute
+ * (50 s still answered, 100 s did not), and one it has closed is only found out by using it. So
+ * a GET that gets nothing at all back on a kept connection is sent once more on a new one. A
+ * POST never rides a kept connection: one that the server had closed could not be told from one
+ * whose request arrived and whose answer was lost, and a result must not be reported twice. */
+enum { kKept = 6, kIdleMs = 30000 };
+
+typedef struct {
+    mbedtls_net_context      net;
+    mbedtls_ssl_context      ssl;
+    mbedtls_ssl_config       conf;
+    mbedtls_entropy_context  entropy;
+    mbedtls_ctr_drbg_context drbg;
+    char     host[256], port[8];
+    uint32_t idleSince;
+} Conn;
+
+static Conn        *s_kept[kKept];
+static SDL_mutex   *s_keptLock;
+
+static void conn_close(Conn *c, int32_t polite)
+{
+    if (!c)
+        return;
+    if (polite)
+        mbedtls_ssl_close_notify(&c->ssl);
+    mbedtls_net_free(&c->net);
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_ctr_drbg_free(&c->drbg);
+    mbedtls_entropy_free(&c->entropy);
+    free(c);
+}
+
+static SDL_mutex *kept_lock(void)
+{
+    SDL_mutex *setup = setup_lock();
+    SDL_LockMutex(setup);
+    if (!s_keptLock)
+        s_keptLock = SDL_CreateMutex();
+    SDL_UnlockMutex(setup);
+    return s_keptLock;
+}
+
+/* A kept connection to host:port, taken out of the list (0 none); those kept too long go. */
+static Conn *conn_take(const char *host, const char *port)
+{
+    SDL_mutex *lock = kept_lock();
+    const uint32_t now = SDL_GetTicks();
+    Conn *found = NULL, *old[kKept];
+    int32_t i, nOld = 0;
+    SDL_LockMutex(lock);
+    for (i = 0; i < kKept; i++) {
+        Conn *c = s_kept[i];
+        if (!c)
+            continue;
+        if (now - c->idleSince > kIdleMs) {
+            old[nOld++] = c;
+            s_kept[i] = NULL;
+        } else if (!found && strcmp(c->host, host) == 0 && strcmp(c->port, port) == 0) {
+            found = c;
+            s_kept[i] = NULL;
+        }
+    }
+    SDL_UnlockMutex(lock);
+    for (i = 0; i < nOld; i++)
+        conn_close(old[i], 1);
+    return found;
+}
+
+static void conn_keep(Conn *c)
+{
+    SDL_mutex *lock = kept_lock();
+    Conn *out = NULL;
+    int32_t i, at = 0;
+    c->idleSince = SDL_GetTicks();
+    SDL_LockMutex(lock);
+    for (i = 0; i < kKept; i++) {
+        if (!s_kept[i]) { at = i; break; }
+        if (s_kept[i]->idleSince < s_kept[at]->idleSince)
+            at = i;                         /* (all taken: the one idle longest goes) */
+    }
+    out = s_kept[at];
+    s_kept[at] = c;
+    SDL_UnlockMutex(lock);
+    conn_close(out, 1);
+}
+
+/* A new connection to host:port, its handshake done: 0 and *out, or the HTTPS_E*. */
+static int32_t conn_open(const char *host, const char *port, Conn **out)
+{
+    Conn *c = (Conn *)calloc(1, sizeof *c);
+    int32_t ret = HTTPS_ETLS;
+    int r;
+    if (!c)
+        return HTTPS_EPROTO;
+    snprintf(c->host, sizeof c->host, "%s", host);
+    snprintf(c->port, sizeof c->port, "%s", port);
+    mbedtls_net_init(&c->net);
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    mbedtls_entropy_init(&c->entropy);
+    mbedtls_ctr_drbg_init(&c->drbg);
+
+    if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy, (const unsigned char *)kUserAgent,
+                              strlen(kUserAgent)) != 0)
+        goto fail;
+    if (mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP) != 0) {
+        ret = HTTPS_ENET;
+        goto fail;
+    }
+    if (mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+        goto fail;
+    mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_ca_chain(&c->conf, &s_ca, NULL);
+    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+    mbedtls_ssl_conf_read_timeout(&c->conf, TIMEOUT_MS);
+    if (mbedtls_ssl_setup(&c->ssl, &c->conf) != 0 || mbedtls_ssl_set_hostname(&c->ssl, host) != 0)
+        goto fail;
+    mbedtls_ssl_set_bio(&c->ssl, &c->net, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
+    while ((r = mbedtls_ssl_handshake(&c->ssl)) != 0) {
+        if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            ret = mbedtls_ssl_get_verify_result(&c->ssl) != 0 ? HTTPS_ECERT : HTTPS_ETLS;
+            if (ret == HTTPS_ECERT)
+                fprintf(stderr, "[https] %s: the certificate did not check out (%08x)\n", host,
+                        (unsigned)mbedtls_ssl_get_verify_result(&c->ssl));
+            goto fail;
+        }
+    }
+    *out = c;
+    return 0;
+fail:
+    conn_close(c, 0);
+    return ret;
+}
+
+/* Has the whole chunked body come? `at` walks the chunks' heads from one call to the next (an
+ * offset into buf, at a chunk's size line); 1 once the last chunk (size 0) and the blank line
+ * after it are there. */
+static int32_t chunks_whole(const char *buf, uint32_t n, uint32_t *at)
+{
+    for (;;) {
+        const char *line = buf + *at, *eol;
+        char *e;
+        unsigned long size;
+        if (*at >= n)
+            return 0;
+        eol = strstr(line, "\r\n");             /* (buf is NUL-terminated at n) */
+        if (!eol)
+            return 0;
+        size = strtoul(line, &e, 16);
+        if (e == line)
+            return 1;                           /* (not a chunk's head: nothing more to wait for) */
+        if (size == 0)
+            return strstr(eol, "\r\n\r\n") != NULL;     /* (trailers, if any, end with a blank line) */
+        if (size > MAX_REPLY || (uint32_t)(eol + 2 - buf) + size + 2 > n)
+            return 0;
+        *at = (uint32_t)(eol + 2 - buf) + (uint32_t)size + 2;
+    }
+}
+
+/* One reply, and no byte past it: to its Content-Length, to the last chunk, or -- a server that
+ * says neither -- until it closes. *whole: the reply ended where its head said, so the connection
+ * is at a request's start again. -1: nothing usable came (*len: how many bytes did). */
+static int32_t read_reply(mbedtls_ssl_context *ssl, int32_t head_only, char **out, uint32_t *len, int32_t *whole)
+{
+    uint32_t cap = 16384, n = 0, bodyAt = 0, want = 0, chunkAt = 0;
+    int32_t headSeen = 0, chunked = 0, sized = 0;
+    char *buf = (char *)malloc(cap + 1);
+    *whole = 0;
+    *len = 0;
+    if (!buf)
+        return -1;
+    s_progressGot = s_progressTotal = 0;
+    for (;;) {
+        int r;
+        if (n == cap) {
+            char *b;
+            if (cap >= MAX_REPLY)
+                break;
+            cap *= 2;
+            b = (char *)realloc(buf, cap + 1);
+            if (!b) {
+                free(buf);
+                return -1;
+            }
+            buf = b;
+        }
+        /* (never past the reply: what a kept connection sends next is the next reply's) */
+        r = mbedtls_ssl_read(ssl, (unsigned char *)buf + n,
+                             sized && want - n < cap - n ? want - n : cap - n);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE ||
+            r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            continue;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == 0)
+            break;
+        if (r < 0) {
+            if (n > 0)
+                break;              /* (a server that just closes the socket: what came is the reply) */
+            free(buf);
+            return -1;
+        }
+        n += (uint32_t)r;
+        *len = n;
+        s_progressGot = n;
+        buf[n] = 0;
+        if (!headSeen) {                /* (the head is in: how long the whole reply will be) */
+            char *end = strstr(buf, "\r\n\r\n"), value[64];
+            int status = 0;
+            if (!end)
+                continue;
+            headSeen = 1;
+            bodyAt = (uint32_t)(end + 4 - buf);
+            *end = 0;                   /* (header() reads the head alone) */
+            sscanf(buf, "HTTP/%*s %d", &status);
+            if (head_only || status == 204 || status == 304 || (status >= 100 && status < 200)) {
+                sized = 1;
+                want = bodyAt;
+            } else if (header(buf, "Transfer-Encoding", value, sizeof value) &&
+                       SDL_strncasecmp(value, "chunked", 7) == 0) {
+                chunked = 1;
+                chunkAt = bodyAt;
+            } else if (header(buf, "Content-Length", value, sizeof value)) {
+                const unsigned long body = strtoul(value, NULL, 10);
+                if (body <= MAX_REPLY) {
+                    sized = 1;
+                    want = bodyAt + (uint32_t)body;
+                    s_progressTotal = want;
+                }
+            }
+            *end = '\r';
+        }
+        if (sized && n >= want) {
+            *whole = n == want;
+            break;
+        }
+        if (chunked && chunks_whole(buf, n, &chunkAt)) {
+            *whole = 1;
+            break;
+        }
+    }
+    buf[n] = 0;
+    *out = buf;
+    *len = n;
     return 0;
 }
 
@@ -239,7 +435,6 @@ static uint32_t dechunk(char *body, uint32_t len)
     return (uint32_t)(out - body);
 }
 
-/* One request: GET (body NULL), or POST of body[bodyLen] as `type` -- any bytes (a file's). */
 static int32_t ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, size_t left)
 {
     while (left > 0) {
@@ -254,19 +449,15 @@ static int32_t ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, s
     return 0;
 }
 
+/* One request: GET (body NULL), or POST of body[bodyLen] as `type` -- any bytes (a file's). */
 static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, const char *type, HttpsReply *reply,
                            char *location, uint32_t locationCap)
 {
     char host[256], port[8], *req = NULL, *raw = NULL;
     const char *path;
-    mbedtls_net_context net;
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context drbg;
+    Conn *c = NULL;
     uint32_t rawLen = 0, reqLen;
-    int32_t ret = HTTPS_EPROTO;
-    int r;
+    int32_t ret = HTTPS_EPROTO, whole = 0, kept, keep = 0, tries;
 
     location[0] = 0;
     if (split_url(url, host, sizeof host, port, sizeof port, &path) != 0)
@@ -274,65 +465,42 @@ static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, 
     if (!ca_list())
         return HTTPS_ENOCA;
 
-    mbedtls_net_init(&net);
-    mbedtls_ssl_init(&ssl);
-    mbedtls_ssl_config_init(&conf);
-    mbedtls_entropy_init(&entropy);
-    mbedtls_ctr_drbg_init(&drbg);
-
-    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char *)kUserAgent,
-                              strlen(kUserAgent)) != 0) {
-        ret = HTTPS_ETLS;
-        goto done;
-    }
-    if (mbedtls_net_connect(&net, host, port, MBEDTLS_NET_PROTO_TCP) != 0) {
-        ret = HTTPS_ENET;
-        goto done;
-    }
-    if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
-                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-        ret = HTTPS_ETLS;
-        goto done;
-    }
-    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&conf, &s_ca, NULL);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-    mbedtls_ssl_conf_read_timeout(&conf, TIMEOUT_MS);
-    if (mbedtls_ssl_setup(&ssl, &conf) != 0 || mbedtls_ssl_set_hostname(&ssl, host) != 0) {
-        ret = HTTPS_ETLS;
-        goto done;
-    }
-    mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
-    while ((r = mbedtls_ssl_handshake(&ssl)) != 0) {
-        if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            ret = mbedtls_ssl_get_verify_result(&ssl) != 0 ? HTTPS_ECERT : HTTPS_ETLS;
-            if (ret == HTTPS_ECERT)
-                fprintf(stderr, "[https] %s: the certificate did not check out (%08x)\n", host,
-                        (unsigned)mbedtls_ssl_get_verify_result(&ssl));
-            goto done;
-        }
-    }
-
     reqLen = (uint32_t)(strlen(path) + strlen(host) + (type ? strlen(type) : 0) + 512);
     req = (char *)malloc(reqLen);
     if (!req)
-        goto done;
+        return HTTPS_EPROTO;
     if (body)
-        snprintf(req, reqLen, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n"
+        snprintf(req, reqLen, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\n"
                  "Content-Type: %s\r\nContent-Length: %u\r\n\r\n",
                  path, host, kUserAgent, type, (unsigned)bodyLen);
     else
-        snprintf(req, reqLen, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n",
+        snprintf(req, reqLen, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\n\r\n",
                  path, host, kUserAgent);
-    if (ssl_write_all(&ssl, (const unsigned char *)req, strlen(req)) != 0 ||
-        (body && ssl_write_all(&ssl, (const unsigned char *)body, bodyLen) != 0)) {
+
+    for (tries = 0; tries < 2; tries++) {
+        c = body || tries ? NULL : conn_take(host, port);
+        kept = c != NULL;
+        if (!c && (ret = conn_open(host, port, &c)) != 0) {
+            c = NULL;
+            goto done;
+        }
         ret = HTTPS_ENET;
-        goto done;
+        free(raw);
+        raw = NULL;
+        rawLen = 0;
+        if (ssl_write_all(&c->ssl, (const unsigned char *)req, strlen(req)) == 0 &&
+            (!body || ssl_write_all(&c->ssl, (const unsigned char *)body, bodyLen) == 0) &&
+            read_reply(&c->ssl, 0, &raw, &rawLen, &whole) == 0 && rawLen > 0)
+            break;
+        /* (nothing came back on a kept connection: the server had closed it -- once more, new) */
+        conn_close(c, 0);
+        c = NULL;
+        if (!kept || rawLen > 0)
+            goto done;
     }
-    if (read_all(&ssl, &raw, &rawLen) != 0) {
-        ret = HTTPS_ENET;
+    if (!c)
         goto done;
-    }
+    ret = HTTPS_EPROTO;
     {
         char *bodyStart = strstr(raw, "\r\n\r\n"), value[512];
         int status = 0;
@@ -351,18 +519,20 @@ static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, 
             reply->length = dechunk(reply->body, reply->length);
         if (status >= 300 && status < 400 && header(raw, "Location", value, sizeof value))
             snprintf(location, locationCap, "%s", value);
+        /* Kept only when the reply ended where its head said and the server did not say it
+         * closes -- anything else, and the next reply on it could not be told from this one's rest. */
+        keep = whole && !(header(raw, "Connection", value, sizeof value) && SDL_strncasecmp(value, "close", 5) == 0);
         ret = 0;
     }
 done:
-    if (ret == 0)
-        mbedtls_ssl_close_notify(&ssl);
+    if (c) {
+        if (keep)
+            conn_keep(c);
+        else
+            conn_close(c, ret == 0);
+    }
     free(req);
     free(raw);
-    mbedtls_net_free(&net);
-    mbedtls_ssl_free(&ssl);
-    mbedtls_ssl_config_free(&conf);
-    mbedtls_ctr_drbg_free(&drbg);
-    mbedtls_entropy_free(&entropy);
     return ret;
 }
 
@@ -467,55 +637,104 @@ void Https_Escape(const char *in, char *out, uint32_t cap)
     out[n] = 0;
 }
 
-/* ---- one request at a time on a thread of its own ---- */
+/* ---- several GETs at once ---- */
 
-static struct {
+typedef struct { const char *url; HttpsReply *reply; } ManyJob;
+
+static int many_main(void *arg)
+{
+    ManyJob *j = (ManyJob *)arg;
+    Https_Request(j->url, NULL, j->reply);
+    return 0;
+}
+
+void Https_RequestMany(const char *const *urls, int32_t count, HttpsReply *replies)
+{
+    enum { kAtOnce = 6 };
+    int32_t done = 0;
+    while (done < count) {
+        ManyJob job[kAtOnce];
+        SDL_Thread *thread[kAtOnce];
+        const int32_t n = count - done < kAtOnce ? count - done : kAtOnce;
+        int32_t i;
+        for (i = 0; i < n; i++) {
+            job[i].url = urls[done + i];
+            job[i].reply = &replies[done + i];
+            memset(job[i].reply, 0, sizeof *job[i].reply);
+            /* (the last on this thread; one that got no thread too) */
+            thread[i] = i + 1 < n ? SDL_CreateThread(many_main, "https-many", &job[i]) : NULL;
+            if (!thread[i])
+                many_main(&job[i]);
+        }
+        for (i = 0; i < n; i++)
+            if (thread[i])
+                SDL_WaitThread(thread[i], NULL);
+        done += n;
+    }
+}
+
+/* ---- requests on threads of their own, kAsync at a time ---- */
+
+enum { kAsync = 4 };
+typedef struct {
     SDL_Thread  *thread;
     SDL_atomic_t done;
     char        *url, *form;
     HttpsReply   reply;
     uint32_t     ticket;                /* the running request's */
-} s_async;
+} AsyncSlot;
+static AsyncSlot s_async[kAsync];
 static uint32_t s_lastTicket;
 
-/* Finished replies their callers had not taken when the thread was wanted again (a screen left
+/* Finished replies their callers had not taken when a thread was wanted again (a screen left
  * before its answer came: the thread stayed taken for the rest of the run, and every later request
  * -- the log-in's too -- found it busy). Kept under their tickets for the caller that comes back. */
 enum { kParked = 4 };
 static struct { uint32_t ticket; HttpsReply reply; } s_parked[kParked];
 
-static int async_main(void *unused)
+static int async_main(void *arg)
 {
-    (void)unused;
+    AsyncSlot *a = (AsyncSlot *)arg;
     /* Below the game's own: a TLS handshake is some hundred ms of arithmetic on an original
      * Xbox, which at the game's priority took turns with its loop and held frames up by as
      * much (the link's round trips with them). Low, it runs while the game waits for the
      * screen, and takes longer only by what that leaves it. */
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
-    Https_Request(s_async.url, s_async.form, &s_async.reply);
-    SDL_AtomicSet(&s_async.done, 1);
+    Https_Request(a->url, a->form, &a->reply);
+    SDL_AtomicSet(&a->done, 1);
     return 0;
 }
 
 /* The finished request's thread joined, its reply handed out (the slot free again). */
-static void async_collect(HttpsReply *reply)
+static void async_collect(AsyncSlot *a, HttpsReply *reply)
 {
-    SDL_WaitThread(s_async.thread, NULL);
-    s_async.thread = NULL;
-    *reply = s_async.reply;
-    memset(&s_async.reply, 0, sizeof s_async.reply);
-    SDL_free(s_async.url);
-    SDL_free(s_async.form);
-    s_async.url = s_async.form = NULL;
-    s_async.ticket = 0;
+    SDL_WaitThread(a->thread, NULL);
+    a->thread = NULL;
+    *reply = a->reply;
+    memset(&a->reply, 0, sizeof a->reply);
+    SDL_free(a->url);
+    SDL_free(a->form);
+    a->url = a->form = NULL;
+    a->ticket = 0;
 }
 
 int32_t Https_StartAsync(const char *url, const char *form, uint32_t *ticket)
 {
-    if (s_async.thread && SDL_AtomicGet(&s_async.done)) {
-        /* (done, not taken: set aside for its caller, in the oldest place if all are full) */
-        const uint32_t t = s_async.ticket;
-        int32_t i, at = 0;
+    AsyncSlot *a = NULL, *stale = NULL;
+    int32_t i;
+    for (i = 0; i < kAsync; i++) {
+        if (!s_async[i].thread) {
+            a = &s_async[i];
+            break;
+        }
+        /* (done, not taken: the oldest of those may make room) */
+        if (SDL_AtomicGet(&s_async[i].done) && (!stale || s_async[i].ticket < stale->ticket))
+            stale = &s_async[i];
+    }
+    if (!a && stale) {
+        /* (set aside for its caller, in the oldest place if all are full) */
+        const uint32_t t = stale->ticket;
+        int32_t at = 0;
         for (i = 0; i < kParked; i++) {
             if (!s_parked[i].ticket) { at = i; break; }
             if (s_parked[i].ticket < s_parked[at].ticket)
@@ -525,27 +744,28 @@ int32_t Https_StartAsync(const char *url, const char *form, uint32_t *ticket)
             fprintf(stderr, "[https] request %u's reply never taken: let go\n", (unsigned)s_parked[at].ticket);
             Https_Free(&s_parked[at].reply);
         }
-        async_collect(&s_parked[at].reply);
+        async_collect(stale, &s_parked[at].reply);
         s_parked[at].ticket = t;
+        a = stale;
     }
-    if (s_async.thread)
+    if (!a)
         return 1;
-    s_async.url  = SDL_strdup(url);
-    s_async.form = form ? SDL_strdup(form) : NULL;
+    a->url  = SDL_strdup(url);
+    a->form = form ? SDL_strdup(form) : NULL;
     if (++s_lastTicket == 0)
         s_lastTicket = 1;
-    s_async.ticket = s_lastTicket;
-    SDL_AtomicSet(&s_async.done, 0);
-    s_async.thread = SDL_CreateThread(async_main, "https", NULL);
-    if (!s_async.thread) {
-        SDL_free(s_async.url);
-        SDL_free(s_async.form);
-        s_async.url = s_async.form = NULL;
-        s_async.ticket = 0;
+    a->ticket = s_lastTicket;
+    SDL_AtomicSet(&a->done, 0);
+    a->thread = SDL_CreateThread(async_main, "https", a);
+    if (!a->thread) {
+        SDL_free(a->url);
+        SDL_free(a->form);
+        a->url = a->form = NULL;
+        a->ticket = 0;
         return 1;
     }
     if (ticket)
-        *ticket = s_async.ticket;
+        *ticket = a->ticket;
     return 0;
 }
 
@@ -560,12 +780,13 @@ void Https_Progress(uint32_t *got, uint32_t *total)
 int32_t Https_TakeAsync(uint32_t ticket, HttpsReply *reply)
 {
     int32_t i;
-    if (ticket && s_async.thread && s_async.ticket == ticket) {
-        if (!SDL_AtomicGet(&s_async.done))
-            return 0;
-        async_collect(reply);
-        return 1;
-    }
+    for (i = 0; i < kAsync; i++)
+        if (ticket && s_async[i].thread && s_async[i].ticket == ticket) {
+            if (!SDL_AtomicGet(&s_async[i].done))
+                return 0;
+            async_collect(&s_async[i], reply);
+            return 1;
+        }
     for (i = 0; i < kParked; i++)
         if (ticket && s_parked[i].ticket == ticket) {
             *reply = s_parked[i].reply;
