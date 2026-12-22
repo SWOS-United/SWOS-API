@@ -19,6 +19,7 @@
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 #include "swos_io.h"            /* swos_data_path: cacert.pem beside the game, or in its assets */
+#include "miniz_swos.h"         /* (the game's miniz: a reply sent gzip-compressed) */
 
 /* (MAX_REPLY: 4 MB until 2026-12-07 -- a world's package is 4.4 MB and came cut off) */
 enum { MAX_REPLY = 64 << 20, MAX_REDIRECTS = 3, TIMEOUT_MS = 15000 };
@@ -450,6 +451,53 @@ static int32_t ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, s
 }
 
 /* One request: GET (body NULL), or POST of body[bodyLen] as `type` -- any bytes (a file's). */
+/* A gzip body (RFC 1952) made plain, in place of the reply's: its header skipped, the deflate
+ * stream inflated, the length and the CRC at its end checked. 1 done. */
+static int32_t gunzip(HttpsReply *reply)
+{
+    const uint8_t *in = (const uint8_t *)reply->body;
+    const uint32_t n = reply->length;
+    uint32_t at = 10, size, crc;
+    size_t outLen = 0;
+    char *out, *grown;
+    if (n < 18 || in[0] != 0x1f || in[1] != 0x8b || in[2] != 8)
+        return 0;
+    if (in[3] & 4) {                            /* FEXTRA */
+        if (at + 2 > n)
+            return 0;
+        at += 2u + (uint32_t)(in[at] | in[at + 1] << 8);
+    }
+    if (in[3] & 8) {                            /* FNAME */
+        while (at < n && in[at])
+            at++;
+        at++;
+    }
+    if (in[3] & 16) {                           /* FCOMMENT */
+        while (at < n && in[at])
+            at++;
+        at++;
+    }
+    if (in[3] & 2)                              /* FHCRC */
+        at += 2;
+    if (at + 8 > n)
+        return 0;
+    crc = (uint32_t)in[n - 8] | (uint32_t)in[n - 7] << 8 | (uint32_t)in[n - 6] << 16 | (uint32_t)in[n - 5] << 24;
+    size = (uint32_t)in[n - 4] | (uint32_t)in[n - 3] << 8 | (uint32_t)in[n - 2] << 16 | (uint32_t)in[n - 1] << 24;
+    out = (char *)tinfl_decompress_mem_to_heap(in + at, n - at - 8, &outLen, 0);
+    if (!out)
+        return 0;
+    if ((uint32_t)outLen != size || (uint32_t)mz_crc32(MZ_CRC32_INIT, (const unsigned char *)out, outLen) != crc ||
+        (grown = (char *)realloc(out, outLen + 1)) == NULL) {       /* (+1: the body's NUL) */
+        mz_free(out);
+        return 0;
+    }
+    grown[outLen] = 0;
+    free(reply->body);
+    reply->body = grown;
+    reply->length = (uint32_t)outLen;
+    return 1;
+}
+
 static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, const char *type, HttpsReply *reply,
                            char *location, uint32_t locationCap)
 {
@@ -470,11 +518,11 @@ static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, 
     if (!req)
         return HTTPS_EPROTO;
     if (body)
-        snprintf(req, reqLen, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\n"
+        snprintf(req, reqLen, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\nAccept-Encoding: gzip\r\n"
                  "Content-Type: %s\r\nContent-Length: %u\r\n\r\n",
                  path, host, kUserAgent, type, (unsigned)bodyLen);
     else
-        snprintf(req, reqLen, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\n\r\n",
+        snprintf(req, reqLen, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\nAccept-Encoding: gzip\r\n\r\n",
                  path, host, kUserAgent);
 
     for (tries = 0; tries < 2; tries++) {
@@ -517,6 +565,13 @@ static int32_t one_request(const char *url, const char *body, uint32_t bodyLen, 
         reply->body[reply->length] = 0;
         if (header(raw, "Transfer-Encoding", value, sizeof value) && SDL_strncasecmp(value, "chunked", 7) == 0)
             reply->length = dechunk(reply->body, reply->length);
+        /* (asked for with Accept-Encoding: a text of 640 KB comes as 90) */
+        if (header(raw, "Content-Encoding", value, sizeof value) && SDL_strncasecmp(value, "gzip", 4) == 0 &&
+            !gunzip(reply)) {
+            Https_Free(reply);
+            reply->status = 0;
+            goto done;                          /* (not what it said it was: no reply understood) */
+        }
         if (status >= 300 && status < 400 && header(raw, "Location", value, sizeof value))
             snprintf(location, locationCap, "%s", value);
         /* Kept only when the reply ended where its head said and the server did not say it
