@@ -7,6 +7,8 @@
  * the game (cacert.pem, Mozilla's, from curl.se) and the host name -- SWOS 2020 ran curl with
  * --insecure and checked neither.
  *
+ * A connection is kept after its reply and the next request to that server takes it.
+ *
  * BLOCKING: a request takes as long as the network does. Call it from a thread of its own,
  * never the menu's (Https_StartAsync does that).
  */
@@ -44,10 +46,16 @@ int32_t Https_Upload(const char *url, const char *field, const char *filename, c
 /* A form value, percent-encoded (RFC 3986's unreserved left as they are) into out[cap]. */
 void    Https_Escape(const char *in, char *out, uint32_t cap);
 
-/* The same request on a thread of its own, one at a time. Start it, keep its ticket, and Take with
+/* `count` GETs at once, each on a thread of its own (six at a time), back when all are in:
+ * replies[i] is urls[i]'s, each as Https_Request fills it (free each with Https_Free). For a
+ * screen that needs several answers before it can show anything: together they take as long as
+ * the slowest, not as their sum. BLOCKING like Https_Request. */
+void    Https_RequestMany(const char *const *urls, int32_t count, HttpsReply *replies);
+
+/* The same request on a thread of its own, four at a time. Start it, keep its ticket, and Take with
  * the ticket each frame until it is not 0: 1 done, *reply filled (the caller frees it). 0 from
- * Start: started, *ticket set; 1: the thread is busy with another request (try again later).
- * A reply its caller has not taken when another request wants the thread -- a screen left before
+ * Start: started, *ticket set; 1: all four threads are busy (try again later).
+ * A reply its caller has not taken when another request wants its thread -- a screen left before
  * its answer came -- is set aside under its ticket, never lost, the thread free again: a screen
  * that comes back takes it still. Only of more than four set aside is the oldest let go; its
  * ticket then Takes HTTPS_EDROPPED (as for a ticket never given). */

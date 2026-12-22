@@ -185,6 +185,14 @@ int32_t Https_Upload(const char *url, const char *field, const char *filename, c
     return r;
 }
 
+/* (one after the other here: the browser's fetch is waited for on the game's one thread) */
+void Https_RequestMany(const char *const *urls, int32_t count, HttpsReply *replies)
+{
+    int32_t i;
+    for (i = 0; i < count; i++)
+        Https_Request(urls[i], NULL, &replies[i]);
+}
+
 void Https_Free(HttpsReply *reply)
 {
     free(reply->body);

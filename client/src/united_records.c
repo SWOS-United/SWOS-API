@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef PROJECT_RECORDS_API
 #define PROJECT_RECORDS_API "https://swos.swosunited.com/swos2020"
@@ -337,7 +338,13 @@ static RunRow find_row(const char *body, int32_t mode, int32_t difficulty)
     return row;
 }
 
-static RunRow view_row(const char *user, int32_t style, int32_t mode, int32_t difficulty)
+/* The player's rows as they are after a run was recorded, for whoever asks for the same rows
+ * right after (UnitedRecords_SpeedrunMine, for the run's announcement): handed out once, within
+ * ten seconds. (The records' requests all come from one thread, the game's records worker.) */
+static char   s_rowsUrl[512], *s_rowsBody;
+static time_t s_rowsAt;
+
+static RunRow view_row(const char *user, int32_t style, int32_t mode, int32_t difficulty, int32_t keep)
 {
     char url[512];
     HttpsReply r;
@@ -345,11 +352,30 @@ static RunRow view_row(const char *user, int32_t style, int32_t mode, int32_t di
     memset(&row, 0, sizeof row);
     snprintf(url, sizeof url, "%s/swosapi_v3.php?conn_mode=1&option=view_rows_v2&username=%s&game_style=%d",
              PROJECT_RECORDS_API, user, (int)style);
+    free(s_rowsBody);
+    s_rowsBody = NULL;
     if (get(url, &r)) {
+        if (keep && (s_rowsBody = (char *)malloc((size_t)r.length + 1)) != NULL) {
+            memcpy(s_rowsBody, r.body, (size_t)r.length + 1);
+            snprintf(s_rowsUrl, sizeof s_rowsUrl, "%s", url);
+            s_rowsAt = time(NULL);
+        }
         row = find_row(r.body, mode, difficulty);
         Https_Free(&r);
     }
     return row;
+}
+
+static int32_t get_rows(const char *url, HttpsReply *r)
+{
+    if (s_rowsBody && strcmp(url, s_rowsUrl) == 0 && time(NULL) - s_rowsAt <= 10) {
+        r->status = 200;
+        r->body = s_rowsBody;
+        r->length = (uint32_t)strlen(s_rowsBody);
+        s_rowsBody = NULL;
+        return 1;
+    }
+    return get(url, r);
 }
 
 static int32_t ends_with(const char *s, const char *tail)
@@ -381,7 +407,7 @@ int32_t UnitedRecords_SpeedrunRun(const UnitedSpeedrun *run, char *line, uint32_
     if (!run->done || run->mode < 0 || run->mode > 7 || run->difficulty < 0 || run->difficulty > 4)
         return 0;               /* (SWOS 2020 sent a run only when it reached its target) */
     Https_Escape(run->user, user, sizeof user);
-    const RunRow old = view_row(user, run->style, run->mode, run->difficulty);
+    const RunRow old = view_row(user, run->style, run->mode, run->difficulty, 0);
     /* the run's replay first (SWOS 2020's uploadReplayFile: the site's replays/upload.php), so the
      * record names a file that is there */
     if (run->replay && run->replaySize && run->replayName && run->replayName[0]) {
@@ -423,7 +449,7 @@ int32_t UnitedRecords_SpeedrunRun(const UnitedSpeedrun *run, char *line, uint32_
         strcmp(old.currentFile, uploaded) != 0)
         delete_replay(old.currentFile);
     /* the line: the player's rank now, and the board's best */
-    const int32_t rank = view_row(user, run->style, run->mode, run->difficulty).ranking;
+    const int32_t rank = view_row(user, run->style, run->mode, run->difficulty, 1).ranking;
     char top[64] = "";
     snprintf(url, sizeof url,
              "%s/swosapi_v3.php?conn_mode=1&option=make_leaderboard_v2&game_style=%d&game_mode=%d&difficulty=%d",
@@ -492,7 +518,7 @@ static int32_t each_row(const char *url, int32_t minFields, RowFn fn, char *out,
     uint32_t left = cap;
     if (cap)
         out[0] = 0;
-    if (!get(url, &r))
+    if (!get_rows(url, &r))
         return 0;
     for (char *line = r.body; line && *line;) {
         char *next = strchr(line, '\n');
