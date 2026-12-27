@@ -273,6 +273,9 @@ static int32_t conn_open(const char *host, const char *port, Conn **out)
                               strlen(kUserAgent)) != 0)
         goto fail;
     if (mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP) != 0) {
+        /* (it closed the socket itself but left its number here: closed again by conn_close, it
+         *  could be another thread's file by then) */
+        mbedtls_net_init(&c->net);
         ret = HTTPS_ENET;
         goto fail;
     }
