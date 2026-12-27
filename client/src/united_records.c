@@ -870,10 +870,15 @@ int32_t UnitedRecords_GaloreShare(const char *user, const char *file, const char
     Https_Free(&r);
     if (data && size) {     /* (SWOS 2020's uploadHilFile: highlights/upload_hil.php?username=) */
         snprintf(url, sizeof url, "%s/highlights/upload_hil.php?username=%s", PROJECT_RECORDS_API, u);
-        if (Https_Upload(url, "myFile", file, data, size, &r) != 0)
+        if (Https_Upload(url, "myFile", file, data, size, &r) != 0) {
+            fprintf(stderr, "[records] the upload of %s (%u bytes): %d\n", file, (unsigned)size, (int)r.status);
             return 0;
+        }
         const int32_t ok = r.status == 200 || r.status == 409;     /* (409: the file is there already --
                                                                      * shared before, its row deleted) */
+        if (!ok)                /* (upload_hil.php says why: "too large", ...) */
+            fprintf(stderr, "[records] the upload of %s (%u bytes): %d %.80s\n", file, (unsigned)size,
+                    (int)r.status, r.body ? (const char *)r.body : "");
         Https_Free(&r);
         return ok;
     }
