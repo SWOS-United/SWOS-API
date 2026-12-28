@@ -273,6 +273,9 @@ static int32_t conn_open(const char *host, const char *port, Conn **out)
                               strlen(kUserAgent)) != 0)
         goto fail;
     if (mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP) != 0) {
+        /* (it closed the socket itself but left its number here: closed again by conn_close, it
+         *  could be another thread's file by then) */
+        mbedtls_net_init(&c->net);
         ret = HTTPS_ENET;
         goto fail;
     }
@@ -452,14 +455,15 @@ static int32_t ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, s
 
 /* One request: GET (body NULL), or POST of body[bodyLen] as `type` -- any bytes (a file's). */
 /* A gzip body (RFC 1952) made plain, in place of the reply's: its header skipped, the deflate
- * stream inflated, the length and the CRC at its end checked. 1 done. */
+ * stream inflated, the length and the CRC at its end checked. An empty body is one too (20 bytes: what
+ * the site sends when a row is written or deleted) -- 1 with "", as the same reply unpacked. 1 done. */
 static int32_t gunzip(HttpsReply *reply)
 {
     const uint8_t *in = (const uint8_t *)reply->body;
     const uint32_t n = reply->length;
     uint32_t at = 10, size, crc;
-    size_t outLen = 0;
-    char *out, *grown;
+    size_t outLen;
+    char *out;
     if (n < 18 || in[0] != 0x1f || in[1] != 0x8b || in[2] != 8)
         return 0;
     if (in[3] & 4) {                            /* FEXTRA */
@@ -483,18 +487,18 @@ static int32_t gunzip(HttpsReply *reply)
         return 0;
     crc = (uint32_t)in[n - 8] | (uint32_t)in[n - 7] << 8 | (uint32_t)in[n - 6] << 16 | (uint32_t)in[n - 5] << 24;
     size = (uint32_t)in[n - 4] | (uint32_t)in[n - 3] << 8 | (uint32_t)in[n - 2] << 16 | (uint32_t)in[n - 1] << 24;
-    out = (char *)tinfl_decompress_mem_to_heap(in + at, n - at - 8, &outLen, 0);
-    if (!out)
+    if (size > MAX_REPLY || (out = (char *)malloc((size_t)size + 1)) == NULL)       /* (+1: the body's NUL) */
         return 0;
-    if ((uint32_t)outLen != size || (uint32_t)mz_crc32(MZ_CRC32_INIT, (const unsigned char *)out, outLen) != crc ||
-        (grown = (char *)realloc(out, outLen + 1)) == NULL) {       /* (+1: the body's NUL) */
-        mz_free(out);
+    /* (into a buffer of ours: tinfl_decompress_mem_to_heap answers NULL for no bytes, as for a failure) */
+    outLen = tinfl_decompress_mem_to_mem(out, size, in + at, n - at - 8, 0);
+    if (outLen != size || (uint32_t)mz_crc32(MZ_CRC32_INIT, (const unsigned char *)out, outLen) != crc) {
+        free(out);
         return 0;
     }
-    grown[outLen] = 0;
     free(reply->body);
-    reply->body = grown;
-    reply->length = (uint32_t)outLen;
+    out[size] = 0;
+    reply->body = out;
+    reply->length = size;
     return 1;
 }
 

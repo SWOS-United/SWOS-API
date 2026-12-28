@@ -10,7 +10,7 @@ by the game or by a script.
 | `replays/upload.php` | `swos2020/replays/upload.php` | the old one stored any file, any name, from anyone, over any other |
 | `replays/.htaccess` | `swos2020/replays/.htaccess` | nothing in `replays/` runs or is served as a script, except `upload.php` |
 | `delete_replay_file.php` | paste over `delete_replay_file()` in `swos2020/swosapi_v3.php` | the old one deleted any file the web server could write, for anyone |
-| `highlights/upload_hil.php` | `swos2020/highlights/upload_hil.php` | SWOS GALORE's SHARE: the old one took its folder from `?username=` as it came (`../` and all) and stored any file over any other |
+| `highlights/upload_hil.php` | `swos2020/highlights/upload_hil.php` | SWOS GALORE's SHARE: the old one took its folder from `?username=` as it came (`../` and all) and stored any file over any other. The name is made small letters: one folder per player (`galoreapi_v15.php` stores it so too) |
 | `highlights/.htaccess` | `swos2020/highlights/.htaccess` | nothing in `highlights/` (or a player's folder in it) runs or is served as a script, except `upload_hil.php` |
 | `challenges/custom/.htaccess`, `mp/db/teams/.htaccess`, `mp/logs/{client,host}/.htaccess`, `mp/logs-auto-enter/{client,host}/.htaccess`, `tactics/.htaccess` | the same folders under `swos2020/` | SWOS 2020's other uploads (custom challenges, multiplayer teams and logs, tactics) store any file too: no script runs there but the folder's own upload script and `index.php` pages. Their upload scripts themselves are unchanged |
 
@@ -30,7 +30,8 @@ After deploying:
 1. Look through `swos2020/replays/` for anything that is not `.7z`, `.srp`, `.rpl` or `.idx`
    (and `upload.php`, `.htaccess`), and through `swos2020/highlights/` (its players' folders) for
    anything that is not `.HIL`: the old uploads took any file, so check nothing else got in.
-2. Check php.ini allows the upload (`upload_max_filesize`, `post_max_size` >= 5M), and that
+2. Check php.ini allows the upload (`upload_max_filesize`, `post_max_size` >= 9M: a
+   highlights file of 10 scenes is 4.6 MB, `upload_hil.php` takes 8), and that
    Apache reads the `.htaccess` (`AllowOverride` for the folder).
 3. Finish a speedrun in SWOS United, logged in: `SWOS.log` says
    `[online-records] speedrun sent (... replay <name>.srp ...)`, and the run plays from LATEST RUNS.

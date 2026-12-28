@@ -22,4 +22,6 @@ Options -Indexes -ExecCGI
     </IfModule>
 </FilesMatch>
 
-LimitRequestBody 5242880
+# The upload's own limit, a little over upload_hil.php's 8 MB (php.ini's upload_max_filesize and
+# post_max_size must allow at least this much too).
+LimitRequestBody 9437184
