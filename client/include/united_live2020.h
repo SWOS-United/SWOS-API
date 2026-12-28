@@ -26,6 +26,12 @@ typedef struct {
     uint64_t unitedMatch;           /* a SWOS United match, by its recorder's id (the server's "source": "united",
                                      * "matchGuid": "united-<16 hex>"); 0: a SWOS 2020 stream */
     int32_t state;                  /* 0 the lobby (no play yet), 1 played, 2 over (the server's matchState) */
+    /* what the match is, all in capitals, "" / -1 where the server does not say */
+    char    type[24];               /* "FRIENDLY", "RANKED", "TOURNAMENT" */
+    char    comp[40], round[40];    /* a league's or cup's name, the round (one letter a byte, Latin-1) */
+    int32_t cup;                    /* 1: a knockout leg */
+    char    playStyle[12];          /* "AMIGA", "PC", "XBOX" */
+    int32_t gameStyle;              /* a SWOS 2020 stream's: 0 the PC's, 1 Amiga, 2 Moon Soccer, 3 Amiga 60, 4 Xbox */
 } UnitedLive2020;
 
 /* The matches live now (up to `cap`): how many, -1 when the server could not be reached. */
