@@ -45,6 +45,25 @@ static void upper(char *s)          /* (the menus' font has capitals only; no sp
     *o = 0;
 }
 
+/* A text of the match, in capitals. JSON's UTF-8 comes out one byte a letter, as the menus' font has
+ * them (Latin-1); a letter that is not in there is left out. */
+static void text(const char *json, int len, const char *path, char *to, size_t cap)
+{
+    char in[128];
+    size_t n = 0;
+    to[0] = 0;
+    if (mjson_get_string(json, len, path, in, sizeof in) <= 0)
+        return;
+    for (const unsigned char *c = (const unsigned char *)in; *c && n + 1 < cap; c++) {
+        if (*c < 0x80)
+            to[n++] = (char)*c;
+        else if ((*c == 0xC2 || *c == 0xC3) && (c[1] & 0xC0) == 0x80)
+            to[n++] = (char)((*c & 3) << 6 | (c[1] & 0x3F));
+    }
+    to[n] = 0;
+    upper(to);
+}
+
 int32_t United_Live2020List(UnitedLive2020 *out, int32_t cap)
 {
     HttpsReply r;
@@ -84,6 +103,17 @@ int32_t United_Live2020List(UnitedLive2020 *out, int32_t cap)
         if (mjson_get_number(p, plen, "$.team2Goals", &v)) m.goals[1] = (int32_t)v;
         if (mjson_get_number(p, plen, "$.gameTime", &v)) m.minute = (int32_t)v;
         m.state = mjson_get_number(p, plen, "$.matchState", &v) ? (int32_t)v : 1;
+        text(p, plen, "$.matchType", m.type, sizeof m.type);
+        text(p, plen, "$.tournaName", m.comp, sizeof m.comp);
+        text(p, plen, "$.roundName", m.round, sizeof m.round);
+        if (!m.comp[0]) {               /* (an older SWOS 2020 says it in one line) */
+            text(p, plen, "$.matchInfo", m.comp, sizeof m.comp);
+            if (m.comp[0] == '{')
+                m.comp[0] = 0;
+        }
+        mjson_get_bool(p, plen, "$.isCupMode", &m.cup);
+        text(p, plen, "$.playStyle", m.playStyle, sizeof m.playStyle);
+        m.gameStyle = mjson_get_number(p, plen, "$.gameStyle", &v) ? (int32_t)v : -1;
         {   /* The server lists SWOS United's own matches too (the ones its recorder shows): told
              * apart by "source", named by the recorder's match id in "matchGuid". They are not
              * SWOS 2020 streams -- the caller has them from the recorder, and takes the clock
