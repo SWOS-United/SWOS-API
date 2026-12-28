@@ -30,7 +30,8 @@ After deploying:
 1. Look through `swos2020/replays/` for anything that is not `.7z`, `.srp`, `.rpl` or `.idx`
    (and `upload.php`, `.htaccess`), and through `swos2020/highlights/` (its players' folders) for
    anything that is not `.HIL`: the old uploads took any file, so check nothing else got in.
-2. Check php.ini allows the upload (`upload_max_filesize`, `post_max_size` >= 5M), and that
+2. Check php.ini allows the upload (`upload_max_filesize`, `post_max_size` >= 9M: a
+   highlights file of 10 scenes is 4.6 MB, `upload_hil.php` takes 8), and that
    Apache reads the `.htaccess` (`AllowOverride` for the folder).
 3. Finish a speedrun in SWOS United, logged in: `SWOS.log` says
    `[online-records] speedrun sent (... replay <name>.srp ...)`, and the run plays from LATEST RUNS.

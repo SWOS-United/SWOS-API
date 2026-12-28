@@ -20,7 +20,7 @@
  */
 declare(strict_types=1);
 
-const MAX_BYTES   = 4 * 1024 * 1024;   /* SWOS 2020's ~600 KB, SWOS United's JSON ~1.2 MB for 10 scenes */
+const MAX_BYTES   = 8 * 1024 * 1024;   /* SWOS 2020's ~600 KB, SWOS United's JSON ~4.6 MB for 10 scenes */
 const RATE_MAX    = 30;
 const RATE_WINDOW = 3600;
 const USER_RE     = '/\A(?!\.)[^\/\\\\\x00-\x1f\x7f]{1,40}\z/';   /* any player's name: no folder (/ \), no leading dot, no .. */
